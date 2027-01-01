@@ -1,0 +1,9 @@
+post_install() {
+    echo "To finish, run this as yourself (not with sudo): /usr/bin/claude-aloud install"
+}
+post_upgrade() {
+    echo "To use the new version, run this as yourself: /usr/bin/claude-aloud install"
+}
+pre_remove() {
+    echo "Each person who set it up should also run: claude-aloud uninstall"
+}

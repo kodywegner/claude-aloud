@@ -1,0 +1,3749 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 kodywegner
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""claude-aloud: speak Claude's replies on Linux with a free, local voice.
+
+Code tab  : Claude Code's Stop hook hands over each finished reply.
+Chat tab  : a watcher reads finished replies through the desktop accessibility
+            bus, the same interface screen readers use.
+Nothing leaves this computer. Run `claude-aloud --help` for the commands.
+"""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import unicodedata
+from pathlib import Path
+from urllib.parse import urlsplit
+
+HOME = Path.home()
+DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "claude-aloud"
+CONF = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "claude-aloud/config.json"
+UNIT = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "systemd/user/claude-aloud.service"
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR") or DATA / "run") / "claude-aloud"
+SETTINGS = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude") / "settings.json"
+BIN = HOME / ".local/bin/claude-aloud"
+
+SLOWEST, FASTEST = 0.5, 2.0     # past about 2.2 words start to get lost
+DEFAULTS = {
+    "enabled": True,
+    "voice": "emma",                  # see VOICES
+    "speed": 1.0,                     # 1.5 is faster, 0.8 is slower
+    "max_chars": 0,                   # 0 reads the whole reply
+    "read_chat": True,                # the Chat tab
+    "read_code": True,                # Code sessions
+    "read_project": True,             # a project's page
+    "read_beside": "chat",            # with a thread open beside a project's chat: "chat", "thread" or "both"
+    "progress": False,                # in Code, also read what Claude says between steps
+    "app_name": "claude",             # accessibility name of the chat app
+    "say_as": [],                     # your own pronunciations: {"written": "...", "said": "...", "capitals": false}
+    "look": "",                       # the settings window: "light", "dark" or "" for the desktop's
+    "settle_seconds": 0.8,            # how long a reply must stay unchanged to count as finished
+}
+
+
+def config():
+    cfg = dict(DEFAULTS)
+    try:
+        cfg.update(json.loads(CONF.read_text()))
+    except FileNotFoundError:
+        pass
+    except ValueError as e:
+        print(f"claude-aloud: ignoring unreadable {CONF}: {e}", file=sys.stderr)
+    cfg["speed"] = min(max(cfg["speed"], SLOWEST), FASTEST)
+    return cfg
+
+
+def save_config(**changes):
+    try:
+        cur = json.loads(CONF.read_text())
+    except FileNotFoundError:
+        cur = {}
+    cur.pop("early", None)          # a switch that earlier versions had
+    cur.update(changes)
+    write_file(CONF, (json.dumps(cur, indent=2) + "\n").encode())
+
+
+def write_file(path, data):
+    """Replace a file in one step, so nothing ever reads half of it."""
+    path = path.resolve()       # write through a symlink
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+
+
+# ---------------------------------------------------------------- text cleanup
+
+def clean(text):
+    """Turn Markdown into something pleasant to hear."""
+    # An unclosed fence runs to the end of the text.
+    text = re.sub(r"(?ms)^[ \t]*(`{3,}|~{3,}).*?(?:^[ \t]*\1[`~]*[ \t]*$|\Z)",
+                  "\nCode block skipped.\n", text)
+    text = re.sub(r"(?s)<!--.*?-->", "", text)
+    text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)\s]*(?:\s+\"[^\"]*\")?\)", r"\1", text)
+    text = re.sub(r"https?://([^/\s)>\]]+)[^\s)>\]]*", r"link to \1", text)
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if re.fullmatch(r"\|?[\s:|-]*-[\s:|-]*\|?", line) or re.fullmatch(r"([*_-]\s*){3,}", line):
+            continue
+        line = re.sub(r"^(#{1,6}|>+)\s+", "", line)
+        line = re.sub(r"^[-*+•]\s+(\[[ xX]\]\s+)?", "", line)
+        if line.startswith("|"):
+            line = ", ".join(c.strip() for c in line.strip("|").split("|") if c.strip())
+        line = re.sub(r"`([^`]*)`", r"\1", line)
+        line = re.sub(r"(\*\*|__|~~)(?=\S)(.+?)(?<=\S)\1", r"\2", line)
+        line = re.sub(r"(?<![\w*])\*(?=\S)([^*]+?)(?<=\S)\*(?![\w*])", r"\1", line)
+        line = re.sub(r"(?<!\w)_(?=\S)([^_]+?)(?<=\S)_(?!\w)", r"\1", line)
+        line = spoken_form(line)
+        if not line:
+            continue
+        if line[-1] not in ".!?:;,…":
+            line += "."          # gives headings and bullets a pause
+        out.append(line)
+    return "\n".join(out)
+
+
+# How to say what is written with symbols. Everything else passes through as it is.
+UNITS = {"KB": "kilobyte", "MB": "megabyte", "GB": "gigabyte", "TB": "terabyte", "KiB": "kibibyte", "MiB": "mebibyte",
+         "GiB": "gibibyte", "ms": "millisecond", "s": "second", "sec": "second", "min": "minute", "h": "hour", "hr": "hour",
+         "Hz": "hertz", "kHz": "kilohertz", "MHz": "megahertz", "GHz": "gigahertz", "px": "pixel", "mm": "millimeter",
+         "cm": "centimeter", "km": "kilometer", "kg": "kilogram", "W": "watt", "fps": "frame per second",
+         "mph": "mile per hour"}
+SUFFIXES = {"py": "pie", "js": "J S", "ts": "T S", "md": "M D", "sh": "S H", "css": "C S S", "html": "H T M L", "json": "jason",
+            "txt": "text", "log": "log", "yml": "yaml", "yaml": "yaml", "toml": "toml", "ini": "ini", "conf": "conf",
+            "cfg": "config", "zip": "zip", "png": "P N G", "jpg": "jay peg", "jpeg": "jay peg", "svg": "S V G", "gif": "gif",
+            "wav": "wave", "mp3": "M P 3", "mp4": "M P 4", "pdf": "P D F", "csv": "C S V", "xml": "X M L", "service": "service",
+            "desktop": "desktop", "local": "local", "com": "com", "co": "co", "org": "org", "net": "net", "dev": "dev", "io": "I O",
+            "ai": "A I", "app": "app", "gz": "G Z", "tar": "tar", "exe": "E X E", "lock": "lock", "bak": "back", "env": "env"}
+KEYS = {"Ctrl": "Control", "Esc": "Escape", "Del": "Delete", "Cmd": "Command", "PgUp": "Page Up", "PgDn": "Page Down",
+        "Win": "Windows"}
+MONTHS = ("January February March April May June July August September October November December").split()
+NOT_THINGS = ("is|was|are|were|will|would|can|could|has|had|you|i|we|they|he|she|it|that|which|and|or|but|for|to|from|in|on|of|"
+              "off|at|by|with|as|if|when|than|so|per|goes|covers|gets|more|less|extra|left|back|worth|a|an|the|thousand|"
+              "million|billion|trillion")
+NUMBER = r"\d+(?:,\d{3})*(?:\.\d+)?"
+
+
+def in_words(number):
+    """1.5 -> one point five. Numbers past twenty stay as they are."""
+    small = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+             "seventeen eighteen nineteen twenty").split()
+    whole, _, part = number.partition(".")
+    return (small[int(whole)] if whole.isdigit() and int(whole) <= 20 else whole) + (
+        " point " + " ".join(small[int(d)] for d in part) if part else "")
+
+
+def spoken_form(line):
+    """Write symbols, units and file names the way a person would say them."""
+    def sub(pattern, new, flags=0):
+        nonlocal line
+        line = re.sub(pattern, new, line, flags=flags)
+
+    def unit(m):
+        one = m[1] == "1"
+        name = UNITS[m[2]]
+        if name != "hertz" and not one and "hertz" not in name:
+            name = re.sub(r"^(\w+)", r"\1s", name)
+        return f"{m[1]} {name}" + {"s": " per second", "h": " per hour"}.get((m[3] or "")[1:], "")
+
+    def path(m):
+        words = m[0].replace("~", " home ").replace("/", " slash ")
+        return " " + re.sub(r"(?<!\w)\.(?=\w)", "dot ", words).strip() + " "
+
+    def money(m):
+        coin, whole, part, big = m[1], m[2], m[3], m[4]
+        name = {"$": "dollar", "€": "euro", "£": "pound"}[coin] + ("" if whole == "1" and not part and not big else "s")
+        if big:
+            return f"{whole}{'.' + part if part else ''} {big.strip()} {name}"
+        if part and len(part) == 2:
+            name = name if whole != "1" else name.rstrip("s")
+            small = ("penny", "pence") if coin == "£" else ("cent", "cents")
+            return f"{whole} {name}" + (f" and {int(part)} {small[int(part) != 1]}" if int(part) else "")
+        return f"{whole}{'.' + part if part else ''} {name}"
+
+    line = re.sub("[\u00a0\u2007\u2009\u202f]", " ", line)
+    line = re.sub("[\u200b-\u200f\u2060\ufeff\u00ad]", "", line)
+    sub(r"^(\d+)[.)]\s+", r"\1, ")                             # a numbered list
+    sub(r"(?i)\be\.g\.,?", "for example,")
+    sub(r"(?i)\bi\.e\.,?", "that is,")
+    sub(r"\betc\.(?=\s+[a-z]|[,;)])", "etcetera")
+    sub(r"\betc\.", "etcetera.")
+    sub(r"\bvs\.?(?=\s)", "versus")
+    sub(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{12,}\b", "a long code")
+    sub(r"\b(\w)\+\+(?!\w)", r"\1 plus plus")
+    sub(r"\b([A-Z])\.(\d+)\b(?!\.\d)", r"\1 dot \2")           # M.2, H.264
+    # Model numbers, such as k7-9310B: that dash doesn't mean "to", and a last letter is no unit. The invisible
+    # mark keeps them apart until the end.
+    sub(r"\b([A-Za-z]+\d+)-(\d+)([A-Z]?)\b", "\\1 \\2\u2060\\3")
+    # Keys pressed together
+    sub(r"\b(?:Meta|Ctrl|Control|Alt|Shift|Super|Cmd|Command|Win|Windows|Fn|Option)(?:\s?\+\s?[\w↑↓←→]+)+",
+        lambda m: " ".join(KEYS.get(k.strip(), k.strip()) for k in m[0].split("+")))
+    for arrow, name in zip("↑↓←→", ("Up", "Down", "Left", "Right")):
+        sub(rf"\b(Meta|Control|Alt|Shift|Super|Command|Windows|Option) {arrow}", rf"\1 {name}")
+    sub(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+", lambda m: m[0].replace("@", " at ").replace("_", " "))
+    # Paths, then names such as settings.py
+    sub(r"(?<![\w/.~])(?:~|\.{1,2})?/(?:[\w.@+-]+/?)+(?<![.])", path)
+    sub(r"(?<![\w/])[\w.-]*[A-Za-z_][\w.-]*/[\w.-]+/(?:[\w.-]+/?)*(?<![.])", path)
+    sub(r"\b([A-Za-z]+)/([A-Za-z]+)\b", lambda m: m[0] if m[2] in ("s", "h") else f"{m[1]} {m[2]}" if m[2] == "or"
+        else f"{m[1]} or {m[2]}" if m[0].lower() == "on/off"
+        else f"{m[1]} slash {m[2]}")
+    sub(rf"(?<=\w)\.({'|'.join(SUFFIXES)})\b(?!\.\w)", lambda m: " dot " + SUFFIXES[m[1]])
+    sub(rf"(?<!\S)\.(?=[A-Za-z])", "dot ")
+    sub(rf"\bdot ({'|'.join(SUFFIXES)})\b", lambda m: "dot " + SUFFIXES[m[1]])
+    # Dates and times
+    sub(r"\b(\d{4})-(0[1-9]|1[0-2])-([0-2]\d|3[01])\b", lambda m: f"{MONTHS[int(m[2]) - 1]} {int(m[3])}, {m[1]}")
+    sub(r"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?=\s*([AaPp])\.?[Mm]\b)?",
+        lambda m: str(int(m[1])) + ("" if m[2] == "00" and m[4] else " o'clock" if m[2] == "00" and not m[3]
+                                    else f" oh {int(m[2])}" if m[2][0] == "0" else f" {m[2]}")
+        + (f" and {int(m[3])} seconds" if m[3] else ""))
+    sub(r"(?<=\d)\s*([AaPp])\.?[Mm]\b\.?(?=\s+[a-z]|[,;:)])", lambda m: f" {m[1].upper()}M")
+    sub(r"(?<=\d)\s*([AaPp])[Mm]\b", lambda m: f" {m[1].upper()}M")
+    # Money, versions, rates and sizes
+    # A $20 card is a 20 dollar card, but the $20 you paid is 20 dollars.
+    for coin, name in (("$", "dollar"), ("€", "euro"), ("£", "pound")):
+        sub(rf"(?i)\b((?:a|an|the|this|that|your|my|our|each|every|another) )\{coin}(\d+(?:,\d{{3}})*)(?=[ -](?!(?:{NOT_THINGS})\b)[a-z])",
+            rf"\1\2 {name}")
+    sub(rf"([$€£])\s?(\d+(?:,\d{{3}})*)(?:\.(\d+))?( (?:thousand|million|billion|trillion))?\b", money)
+    sub(r"\b[vV](?=\d)", "version ")
+    sub(r"\b\d+(?:\.\d+){2,}\b", lambda m: m[0].replace(".", " point "))
+    sub(rf"({NUMBER})\s*(?:×|✕|x)\s*(?={NUMBER})", r"\1 by ")
+    # Written out, or a voice runs the number and the x together.
+    sub(rf"({NUMBER})\s*(?:×|✕|x)(?!\w)", lambda m: in_words(m[1]) + " x")
+    sub(rf"[×✕]\s*(?={NUMBER})", "times ")
+    sub(r"\b24/7\b", "24 7")
+    sub(rf"\b(\d+)/(\d+)\b(?!/)", r"\1 out of \2")
+    sub(rf"({NUMBER})\s+[−-]\s+(?={NUMBER})", r"\1 minus ")
+    sub(rf"(?<![\d-])(?!\d{{3}}-\d{{4}}\b)({NUMBER})\s*[–—−-]\s*(?={NUMBER}(?!-?\d))", r"\1 to ")
+    sub(rf"(?<![\w)])[-−](?={NUMBER})", "minus ")
+    sub(r"(?<![Tt]he )(?<![Ee]arly )(?<![Ll]ate )(?<![Mm]id-)" + rf"\b(?<![\d.])(?!\d{{3}}0s\b)({NUMBER})\s?({'|'.join(UNITS)})(/[sh])?\b", unit)
+    sub(rf"({NUMBER})\s?°\s?([CF])\b", lambda m: f"{m[1]} degrees " + {"C": "Celsius", "F": "Fahrenheit"}[m[2]])
+    sub(r"\s?°", " degrees")
+    sub(r"\b(\d+)\.(\d{2,})\b", lambda m: f"{m[1]} point {' '.join(m[2])}")
+    sub(r"\b(\d+)\.(\d)\b", r"\1 point \2")
+    # Single symbols
+    sub(r"(?<=\d)\s*(?:→|->|=>)\s*(?=\d)", " to ")
+    sub(r"(?<=[a-z])\s*(?:→|->|=>)\s*(?=\d)", " to ")
+    sub(r"\s*(?:→|←|↔|->|=>|<-|•|·|[—–])\s*", ", ")
+    sub(rf"[~≈]\s*(?=[$€£]?\d)", "about ")
+    sub(r"(?<!\S)--?(?=[A-Za-z])", "")
+    sub(r"#(?=\d)", "number ")
+    sub(r"@(?=\w)", " at ")
+    for symbol, words in (("÷", "divided by"), ("±", "plus or minus"), ("≈", "about"), ("≤", "at most"), ("<=", "at most"),
+                          ("≥", "at least"), (">=", "at least"), ("≠", "not equal to"), ("==", "equals"), ("&", "and"),
+                          ("=", "equals"), ("%", "percent"), ("×", "times")):
+        line = line.replace(symbol, f" {words} ")
+    sub(r"(?<=[\w)])\s*\+\s*(?=[\w(])", " plus ")
+    sub(r"(?<=\d)\+", " plus")
+    sub(r"(?<=\d)\s*<\s*(?=\d)", " less than ")
+    sub(r"(?<=\d)\s*>\s*(?=\d)", " more than ")
+    sub(r"(?<=\w)\s+>\s+(?=\w)", ", ")
+    # Leave out what nobody would say. Letters of any language stay.
+    line = "".join(c if c.isalnum() or c.isspace() or c in ".,!?;:'\"’‘“”()-…/。、！？，：；「」『』" or unicodedata.category(c) in ("Mn", "Mc")
+                   else "" if unicodedata.category(c) in ("So", "Sk", "Cs", "Co", "Cn", "Cf") else " " for c in line)
+    sub(r"\s+", " ")
+    sub(r"\s+(?=[,.;:!?](?:\s|$))", "")
+    sub(r",(?:\s*,)+|(?<=[.!?:;]),", lambda m: "," if m[0].startswith(",") and len(m[0]) > 1 else "")
+    line = re.sub(r"^[\s,;:/-]+", "", line).rstrip(" ,-/")
+    return line if re.search(r"\w", line) else ""
+
+
+def respell(text, entries):
+    """Swap in the user's own pronunciations, whole words only.
+
+    This runs on text whose symbols are already in words, so an entry for
+    settings.py also matches "settings dot pie".
+    """
+    found = {}
+    for e in entries:
+        written, said = str(e.get("written", "")).strip(), str(e.get("said", "")).strip()
+        for form in {written, spoken_form(written)} if written and said else ():
+            if form:
+                found[form if e.get("capitals") else form.lower(), bool(e.get("capitals"))] = said
+    if not found:
+        return text
+    forms = sorted(found, key=lambda f: (-len(f[0]), not f[1]))     # the longest match wins
+    pattern = "|".join(f"({re.escape(form)})" if exact else f"((?i:{re.escape(form)}))" for form, exact in forms)
+    return re.sub(rf"(?<!\w)(?:{pattern})(?!\w)", lambda m: found[forms[m.lastindex - 1]], text)
+
+
+# ------------------------------------------------------------------- voices
+#
+# Three engines, each in its own folder under DATA/engines with its own Python:
+#   kokoro  small, runs on the processor
+#   qwen    medium, needs an NVIDIA card
+#   zonos   medium, needs an NVIDIA card
+# Both are pinned: packages in engines/<name>.txt, models by revision below.
+
+VOICES = {
+    "emma": {"name": "Emma", "about": "Woman, British English", "engine": "kokoro", "id": "bf_emma"},
+    "heart": {"name": "Heart", "about": "Woman, American English", "engine": "kokoro", "id": "af_heart"},
+    "michael": {"name": "Michael", "about": "Man, American English", "engine": "kokoro", "id": "am_michael"},
+    "aiden": {"name": "Aiden", "about": "Man, American English", "engine": "qwen", "id": "Aiden"},
+    "rupert": {"name": "Rupert", "about": "Man, British English", "engine": "zonos", "id": "Rupert"},
+    "savannah": {"name": "Savannah", "about": "Woman, American English", "engine": "zonos", "id": "Savannah"},
+}
+# size: bytes on disk. download: bytes to fetch. rate: samples a second of the sound it makes.
+# card: MiB of graphics memory the card must have, and must have free. uses: GB while speaking.
+ENGINES = {
+    "kokoro": {"name": "Kokoro", "tag": "#62c9bd", "torch": "cpu", "size": 1.3e9, "download": 0.7e9, "rate": 24000, "voices": ".pt",
+               "repo": "hexgrad/Kokoro-82M",
+               "revision": "f3ff3571791e39611d31c381e3a41a3af07b4987", "files": ["config.json", "kokoro-v1_0.pth"]},
+    "qwen": {"name": "Qwen", "tag": "#c4aae6", "torch": "cu132", "size": 6.7e9, "download": 5.5e9, "rate": 24000,
+             "card": (5800, 3400), "uses": 2.2, "repo": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+             "revision": "85e237c12c027371202489a0ec509ded67b5e4b5",
+             "files": ["config.json", "generation_config.json", "merges.txt", "model.safetensors", "preprocessor_config.json",
+                       "tokenizer_config.json", "vocab.json", "speech_tokenizer/*.json"],
+             # Its second model turns codes into sound. A third of that file is for listening to recordings, which is
+             # never done here, so only the rest is fetched.
+             "part": {"file": "speech_tokenizer/model.safetensors", "to": "model/speech_tokenizer/model.safetensors",
+                      "keep": ["decoder."], "sha256": "05ca49a1053744de7b3a60aa63eea72407589d9b299dee06b523991b6068ff9b"}},
+    "zonos": {"name": "Zonos", "tag": "#f0b27a", "torch": "cu132", "size": 6.9e9, "download": 5.2e9, "rate": 44100, "voices": ".safetensors",
+              "card": (5800, 4200), "uses": 3.3, "repo": "Zyphra/ZONOS3-Mini", "revision": "8843977b1f3340c2bd8d7082692809ad5189e33c",
+              "files": ["config.json", "generation_config.json", "processor_config.json", "tokenizer.json", "tokenizer_config.json",
+                        "chat_template.jinja", "model.safetensors"],
+              # Its second model turns codes into sound. Nine tenths of that file is for listening to recordings, which is
+              # never done here, so only the rest is fetched.
+              "part": {"file": "model.safetensors", "to": "codec/model.safetensors", "files": ["config.json"],
+                       "repo": "Zyphra/ZAC-1", "revision": "3acf2d66a636d03881d23115ddf05c20b02ae2d8",
+                       "keep": ("decoder.", "quantizer."), "sha256": "308eb8960e6528f072450f327bf245f07d977d09a279303fad1194d0dfde1f0f"}},
+}
+SHARED = {"cu132": {"size": 4.3e9, "download": 3.1e9}}        # what two engines with the same PyTorch have in common
+ON_CARD = [e for e in ENGINES if "card" in ENGINES[e]]
+STAND_INS = [v for v in VOICES if VOICES[v]["engine"] == "kokoro"]     # speak when the chosen voice can't
+ENGINE_DIR = DATA / "engines"
+UV_VERSION = "0.14.0"
+TEMPERATURE = 0.7           # how freely Aiden varies his reading
+TAKES = 6                   # how many ways Aiden starts each text, to keep the calmest one
+LISTEN = 10                 # for how many frames (80 ms each) before choosing
+FRAMES_BEFORE = 100         # what Aiden hears again of the sound before each part
+IDLE_SECONDS = float(os.environ.get("CLAUDE_ALOUD_IDLE", 600))
+ALONE = 150         # phonemes: Kokoro needs company for anything shorter
+
+
+class VoiceProblem(Exception):
+    """A reason a voice can't be used, in words for the user."""
+
+
+def engine_python(engine):
+    return ENGINE_DIR / engine / "venv/bin/python"
+
+
+def packages(engine):
+    """The pinned package list: beside this script, or where installing put it."""
+    for folder in (Path(__file__).resolve().parent / "engines", DATA / "packages"):
+        if (folder / f"{engine}.txt").exists():
+            return folder / f"{engine}.txt"
+    raise VoiceProblem(f"The package list for {ENGINES[engine]['name']} is missing. Run the install again.")
+
+
+def engine_ready(engine):
+    """What was recorded when the engine finished installing, or None."""
+    try:
+        return json.loads((ENGINE_DIR / engine / "ready.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def voice_file(voice):
+    """The voice's own file inside its engine's model folder, or None if the model has it built in."""
+    v = VOICES[voice]
+    ending = ENGINES[v["engine"]].get("voices")
+    return f"voices/{v['id']}{ending}" if ending else None
+
+
+def voice_installed(voice):
+    if voice not in VOICES or not engine_ready(VOICES[voice]["engine"]):
+        return False
+    own = voice_file(voice)
+    return not own or (ENGINE_DIR / VOICES[voice]["engine"] / "model" / own).exists()
+
+
+def installed_voices():
+    return [v for v in VOICES if voice_installed(v)]
+
+
+def graphics_card():
+    """(total, free) graphics memory in MiB of the first NVIDIA card, or None."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=10)
+        total, free = r.stdout.splitlines()[0].split(",")
+        return int(total), int(free)
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return None
+
+
+def unsupported(voice):
+    """Why this computer can't run a voice, or None."""
+    needs = ENGINES[VOICES[voice]["engine"]].get("card")
+    if needs:
+        card = graphics_card()
+        if not card or card[0] < needs[0]:
+            return f"Needs an NVIDIA graphics card with at least {-(-needs[0] // 1024)} GB of memory"
+    return None
+
+
+def twin(engine):
+    """An installed engine that uses the same PyTorch, so most of it can be shared. Or None."""
+    return next((e for e in ENGINES if e != engine and ENGINES[e]["torch"] == ENGINES[engine]["torch"] and engine_ready(e)), None)
+
+
+def still_needed(engine, what):
+    """Bytes an engine adds to the "size" on disk or the "download", in GB."""
+    return (ENGINES[engine][what] - (SHARED[ENGINES[engine]["torch"]][what] if twin(engine) else 0)) / 1e9
+
+
+def disk_use(path, alone=False):
+    """Bytes a folder takes. With alone, only what deleting it would free: files shared with another engine don't count."""
+    seen, total = set(), 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                st = os.lstat(os.path.join(root, f))
+            except OSError:
+                continue
+            if st.st_ino not in seen and not (alone and st.st_nlink > 1):
+                seen.add(st.st_ino)
+                total += st.st_blocks * 512
+    return total
+
+
+# Parts of the packages that are only for building or testing other programs, for studying a program's speed, or for
+# several graphics cards working together. No engine opens them.
+NOT_NEEDED = ("torch/include", "torch/test", "torch/bin/test_*", "torch/bin/*Test", "torch/bin/tutorial_*",
+              "torch/bin/protoc*", "nvidia/**/include", "nvidia/**/*.a", "nvidia/**/*.bc",
+              "nvidia/**/*.ltoir", "nvidia/**/libcusolverMg.so*", "nvidia/**/libnvperf_*.so*")
+
+
+def site_packages(engine):
+    return next((ENGINE_DIR / engine / "venv/lib").glob("python3*/site-packages"))
+
+
+def trim(engine):
+    for pattern in NOT_NEEDED:
+        for path in list(site_packages(engine).glob(pattern)):
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+
+
+def share_packages(engine):
+    """Start from the packages of an installed engine with the same PyTorch, as hard links: one file on the disk
+    with two names. So the gigabytes both use are downloaded and stored once. Removing either leaves the other whole."""
+    def link(a, b):
+        try:
+            os.link(a, b)
+        except OSError:
+            shutil.copy2(a, b)
+    if other := twin(engine):
+        shutil.copytree(site_packages(other), site_packages(engine), symlinks=True, copy_function=link, dirs_exist_ok=True)
+
+
+def download_part(url, keep, to, sha256):
+    """Fetch only the tensors whose names start with one of keep from a large .safetensors file."""
+    from urllib.request import Request, urlopen
+
+    def get(start, end):
+        """Yield bytes start to end, picking up again where a broken connection stopped."""
+        tries = 0
+        while start < end:
+            try:
+                with urlopen(Request(url, headers={"Range": f"bytes={start}-{end - 1}", "User-Agent": "python"}), timeout=60) as answer:
+                    if answer.status != 206:
+                        raise VoiceProblem("Downloading the voice failed: the server can't send part of a file.")
+                    while block := answer.read(1 << 20):
+                        yield block
+                        start, tries = start + len(block), 0
+            except OSError as e:
+                tries += 1
+                if tries > 4:
+                    raise VoiceProblem(f"Downloading the voice failed: {e}")
+                time.sleep(tries * 2)
+
+    # The file starts with the length of its table of contents, then the table, then the tensors.
+    size = int.from_bytes(b"".join(get(0, 8)), "little")
+    if size > 50e6:
+        raise VoiceProblem("Downloading the voice failed: the file isn't what was expected.")
+    table = json.loads(b"".join(get(8, 8 + size)))
+    names = sorted((n for n in table if n.startswith(tuple(keep))), key=lambda n: table[n]["data_offsets"])
+    runs, head, at = [], {}, 0
+    for n in names:
+        start, end = table[n]["data_offsets"]
+        head[n] = {**table[n], "data_offsets": [at, at + end - start]}
+        at += end - start
+        if runs and runs[-1][1] == start:
+            runs[-1][1] = end
+        else:
+            runs.append([start, end])
+    head = json.dumps(head, separators=(",", ":")).encode()
+    head += b" " * (-len(head) % 8)
+    seen = hashlib.sha256()
+    with open(to, "wb") as out:
+        def put(block):
+            seen.update(block)
+            out.write(block)
+        put(len(head).to_bytes(8, "little") + head)
+        for start, end in runs:
+            for block in get(8 + size + start, 8 + size + end):
+                put(block)
+    if seen.hexdigest() != sha256:
+        to.unlink()
+        raise VoiceProblem("Downloading the voice failed: the file arrived damaged. Try again.")
+
+
+def install_voice(voice, report=lambda step, share: None):
+    """Install a voice, and its engine if needed, from their official sources."""
+    if voice not in VOICES:
+        raise VoiceProblem(f"There is no voice called {voice}. Choose from: {', '.join(VOICES)}.")
+    v = VOICES[voice]
+    engine, spec = v["engine"], ENGINES[v["engine"]]
+    why = unsupported(voice)
+    if why:
+        raise VoiceProblem(f"{v['name']} can't run on this computer. {why}.")
+    ENGINE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(ENGINE_DIR / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)        # one install at a time
+        _install_voice(voice, engine, spec, report)
+
+
+def _install_voice(voice, engine, spec, report):
+    home, cache = ENGINE_DIR / engine, ENGINE_DIR / "cache"
+    wanted = hashlib.sha256(packages(engine).read_bytes() + repr((spec["revision"], spec.get("part"), NOT_NEEDED)).encode()).hexdigest()
+    env = {**os.environ, "UV_CACHE_DIR": str(cache), "UV_PYTHON_INSTALL_DIR": str(ENGINE_DIR / "python"),
+           "UV_PYTHON_PREFERENCE": "only-managed", "UV_NO_CONFIG": "1", "HF_HOME": str(cache / "hf"),
+           "HF_HUB_DISABLE_TELEMETRY": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1"}
+    env.pop("VIRTUAL_ENV", None)
+
+    def run(what, *command):
+        r = subprocess.run([str(c) for c in command], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if r.returncode:
+            (DATA / "install.log").write_text(r.stdout)
+            last = next((l for l in reversed(r.stdout.splitlines()) if l.strip()), "no message")
+            raise VoiceProblem(f"{what} failed: {last.strip()[:200]} (full text in {DATA / 'install.log'})")
+
+    def download(files, spec=spec, folder="model"):
+        report("Downloading the voice", None)
+        run("Downloading the voice", engine_python(engine), "-c",
+            "import json,sys; from huggingface_hub import snapshot_download as d; a=json.loads(sys.argv[1]); "
+            "d(a['repo'], revision=a['revision'], local_dir=a['to'], allow_patterns=a['files'])",
+            json.dumps({"repo": spec["repo"], "revision": spec["revision"], "to": str(home / folder), "files": files}))
+
+    def download_rest():
+        part = spec["part"]
+        source = {**spec, **part}
+        if "files" in part:
+            download(part["files"], part, Path(part["to"]).parts[0])
+        download_part(f"https://huggingface.co/{source['repo']}/resolve/{source['revision']}/{part['file']}", part["keep"],
+                      home / part["to"], part["sha256"])
+        about = home / "model/processor_config.json"
+        if about.exists():      # Zonos' text reader would fetch the whole file again. It isn't needed for that.
+            about.write_text(json.dumps({k: v for k, v in json.loads(about.read_text()).items() if k != "audio_tokenizer"}))
+
+    own = [voice_file(voice)] if voice_file(voice) else []
+    ready = engine_ready(engine)
+    try:
+        if ready and ready.get("packages") == wanted:
+            if not voice_installed(voice):
+                download(own)
+            return
+        keep = [voice_file(o) for o in installed_voices() if VOICES[o]["engine"] == engine and voice_file(o)]
+        free = shutil.disk_usage(ENGINE_DIR).free
+        needs = still_needed(engine, "size") * 1.6
+        if free < needs * 1e9:
+            raise VoiceProblem(f"Not enough disk space: needs about {needs:.0f} GB free while installing.")
+        stop_engine(engine)
+        shutil.rmtree(home, ignore_errors=True)
+        home.mkdir(parents=True)
+        report("Preparing", 0)
+        uv = ENGINE_DIR / "uv/bin/uv"
+        if not uv.exists():
+            run("Preparing", sys.executable, "-m", "venv", ENGINE_DIR / "uv")
+            run("Preparing", ENGINE_DIR / "uv/bin/python", "-m", "pip", "install", "-q", "--no-cache-dir", f"uv=={UV_VERSION}")
+        run("Preparing Python", uv, "venv", "-q", "--python", "3.12", home / "venv")
+        report("Downloading the engine", None)
+        share_packages(engine)
+        run("Downloading the engine", uv, "pip", "sync", "--python", engine_python(engine),
+            f"--torch-backend={spec['torch']}", "--build-constraints", packages(engine), packages(engine))
+        trim(engine)
+        download(spec["files"] + own + keep)
+        if "part" in spec:
+            download_rest()
+        write_file(home / "ready.json", json.dumps({"packages": wanted, "size": disk_use(home)}).encode())
+    finally:
+        shutil.rmtree(cache, ignore_errors=True)
+        shutil.rmtree(ENGINE_DIR / "uv", ignore_errors=True)        # only needed for installing
+        for folder in ("model", "codec"):
+            shutil.rmtree(home / folder / ".cache", ignore_errors=True)
+        if not engine_ready(engine):
+            shutil.rmtree(home, ignore_errors=True)
+            tidy_engines()
+
+
+def tidy_engines():
+    """Drop the shared tools once no engine is left."""
+    if not any(engine_ready(e) for e in ENGINES):
+        for name in ("uv", "python", "cache"):
+            shutil.rmtree(ENGINE_DIR / name, ignore_errors=True)
+
+
+def remove_voice(voice):
+    """Delete a voice, and its engine once nothing uses it. Returns the voice now in use, or ""."""
+    if not voice_installed(voice):
+        raise VoiceProblem("That voice isn't installed.")
+    v, current = VOICES[voice], chosen_voice()
+    others = [o for o in installed_voices() if o != voice and VOICES[o]["engine"] == v["engine"]]
+    if others:
+        (ENGINE_DIR / v["engine"] / "model" / voice_file(voice)).unlink()
+    else:
+        stop_engine(v["engine"])
+        (ENGINE_DIR / v["engine"] / "ready.json").unlink()
+        shutil.rmtree(ENGINE_DIR / v["engine"])
+        tidy_engines()
+    if voice == current:
+        current = next(iter(installed_voices()), "")
+        save_config(voice=current or "emma")
+    return current
+
+
+def chosen_voice(cfg=None):
+    voice = (cfg or config())["voice"]
+    return voice if voice in VOICES else "emma"
+
+
+# ---------------------------------------------------------- voice process
+#
+# Loading a voice takes seconds, so each engine stays loaded in its own small
+# process. It listens on a socket in RUN, a folder only this user can open.
+
+VOICE_UNIT = UNIT.with_name("claude-aloud-voice@.service")
+
+
+def stop_engine(engine):
+    if VOICE_UNIT.exists():
+        subprocess.run(["systemctl", "--user", "stop", f"claude-aloud-voice@{engine}"], capture_output=True)
+    try:                    # one started without systemd
+        pid = int((RUN / f"{engine}.pid").read_text())
+        if b"_serve" in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0"):
+            os.kill(pid, signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+
+
+def connect(engine):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(str(RUN / f"{engine}.sock"))
+        return s
+    except OSError:
+        s.close()
+        return None
+
+
+def running(engine):
+    """Whether an engine is loaded or loading: its process holds a lock all the while."""
+    try:
+        with open(RUN / f"{engine}.lock") as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def start_engine(engine):
+    """Start loading an engine, without waiting for it."""
+    if engine in ON_CARD:
+        for other in ON_CARD:
+            if other != engine and running(other):
+                stop_engine(other)          # never two on the graphics card
+        needs = ENGINES[engine]["card"][1]
+        for wait in (0.3, 0.7, 1, 0):       # memory that was just given back takes a moment to show
+            card = graphics_card()
+            if not card:
+                raise VoiceProblem("the graphics card isn't available")
+            if card[1] >= needs:
+                break
+            time.sleep(wait)
+        else:
+            raise VoiceProblem(f"only {card[1] / 1024:.1f} GB of graphics memory was free, and it needs about {needs / 1000:.0f} GB")
+    RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (RUN / f"{engine}.failed").unlink(missing_ok=True)
+    if VOICE_UNIT.exists():
+        unit = f"claude-aloud-voice@{engine}"
+        subprocess.run(["systemctl", "--user", "reset-failed", unit], capture_output=True)
+        if subprocess.run(["systemctl", "--user", "start", "--no-block", unit], capture_output=True).returncode == 0:
+            return
+    subprocess.Popen([str(engine_python(engine)), os.path.abspath(__file__), "_serve", engine], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/")
+
+
+def reach_engine(engine, wait=90):
+    s = connect(engine)
+    if s:
+        return s
+    start_engine(engine)
+    end = time.time() + wait
+    while time.time() < end:
+        s = connect(engine)
+        if s:
+            return s
+        failed = RUN / f"{engine}.failed"
+        if failed.exists():
+            raise VoiceProblem(failed.read_text() or "it didn't start")
+        time.sleep(0.05)
+    raise VoiceProblem("it took too long to start")
+
+
+def warm_up():
+    """Have the chosen voice loaded by the time a reply is finished."""
+    voice = chosen_voice()
+    for v in [voice] + [o for o in STAND_INS if o != voice]:
+        if not voice_installed(v):
+            continue
+        engine = VOICES[v]["engine"]
+        s = connect(engine)
+        if s:
+            with s:
+                s.sendall(b'{"warm": true}\n')
+            return
+        if engine in ON_CARD and any(running(o) for o in ON_CARD if o != engine) and speaking():
+            return              # the voice used before this one is still reading
+        try:
+            return start_engine(engine)
+        except VoiceProblem:
+            continue            # no room on the graphics card: ready the stand-in
+
+
+def request(voice, pieces, rate=None):
+    """Yield sound as it is made, and None after each finished piece. Rate is for a player that is already going."""
+    v = VOICES[voice]
+    with reach_engine(v["engine"]) as s, s.makefile("rb") as f:
+        s.sendall(json.dumps({"voice": v["id"], "pieces": pieces, "rate": rate}).encode() + b"\n")
+        done = 0
+        while done < len(pieces):
+            head = json.loads(f.readline() or b'{"error": "it stopped unexpectedly"}')
+            if "error" in head:
+                raise VoiceProblem(head["error"])
+            if head.get("done"):
+                done += 1
+                yield None
+                continue
+            sound = f.read(head["bytes"])
+            if len(sound) != head["bytes"]:
+                raise VoiceProblem("it stopped unexpectedly")
+            yield sound
+
+
+SHORT_FORMS = r"(?:\b(?:e\.g|i\.e|etc|vs|approx|Dr|Mr|Mrs|Ms|Prof|St|No|Fig|Inc|Ltd|Jr|Sr|cf|ca)|\b[A-Z]|^\W*\d+)\.$"
+
+
+def sentences(text):
+    """Where each finished sentence ends: [(end, whether the line ends there), ...]. The last stretch isn't in it."""
+    ends = []
+    for m in re.finditer(r"[.!?…][\"')\]”’*_]*(?=\s+\S)|\n", text):
+        if m[0] == "\n":
+            ends.append((m.end(), True))
+        elif "\n" not in text[m.end():m.end() + 1]:
+            line = text[text.rfind("\n", 0, m.start()) + 1:m.start() + 1]
+            if not re.search(SHORT_FORMS, line) and not text[m.end():].lstrip()[:1].islower():
+                ends.append((m.end(), False))
+    return ends
+
+
+def split_text(text, limit=400, first=140):
+    """Pieces to make one by one, whole sentences wherever possible.
+
+    The first piece is one sentence, so sound starts soon. After that, sentences
+    of one paragraph stay together, because a voice sounds most natural with the
+    whole paragraph at hand.
+    """
+    out = []
+    for line in text.splitlines():
+        start = True            # never join two lines: the break is a pause
+        for s in re.split(r"(?<=[.!?…])[\"')\]”’]?\s+(?=\S)", line.strip()):
+            while len(s) > (first if not out else limit):
+                most = first if not out else limit
+                cut = max(s.rfind(mark, 0, most) for mark in (", ", "; ", ": "))
+                cut = cut + 1 if cut > 30 else (s.rfind(" ", 0, most) if " " in s[:most] else most)
+                out.append(s[:cut].strip())
+                s = s[cut:].strip()
+                start = False
+            if not s:
+                continue
+            if start or len(out) == 1 or len(out[-1]) + len(s) > limit:
+                out.append(s)
+            else:
+                out[-1] += " " + s
+            start = False
+    return [p for p in out if re.search(r"\w", p)]
+
+
+def together(pieces, limit=400):
+    """Join pieces again, for a voice that starts speaking before a piece is finished. It sounds best with more at once.
+
+    Not where there are numbers, though: in a list of prices it lost its place, and left out the rest.
+    """
+    out = []
+    for p in pieces:
+        if out and len(out[-1]) + len(p) < limit and not re.search(r"\d", out[-1] + p):
+            out[-1] += "\n" + p
+        else:
+            out.append(p)
+    return out
+
+
+def changer(speed, out, rate):
+    """A program that changes the speed, not the pitch, of sound on its way to out."""
+    form = ["-f", "s16le", "-ar", str(rate), "-ac", "1"]
+    return subprocess.Popen(["ffmpeg", "-v", "error", "-fflags", "nobuffer", "-probesize", "32", "-analyzeduration", "0", *form,
+                             "-i", "-", "-af", f"atempo={speed:.3f}", "-flush_packets", "1", *form, "-"],
+                            stdin=subprocess.PIPE, stdout=out)
+
+
+def fast_cores():
+    """One thread per core, on the fastest kind of core this processor has."""
+    cores = {}
+    for c in os.sched_getaffinity(0):
+        base = Path(f"/sys/devices/system/cpu/cpu{c}")
+        try:
+            speed = int((base / "cpufreq/cpuinfo_max_freq").read_text())
+        except (OSError, ValueError):
+            speed = 0
+        try:
+            core = (base / "topology/thread_siblings_list").read_text()
+        except OSError:
+            core = str(c)
+        cores.setdefault(core, (speed, c))
+    top = max(s for s, _ in cores.values())
+    # Cores of one kind can differ a little in top speed.
+    return sorted(c for s, c in cores.values() if s >= top * 0.9)[:8]
+
+
+def give_back_memory():
+    """Loading uses far more memory than speaking. Return the spare to the computer."""
+    import ctypes
+    import gc
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+class Gone(Exception):
+    """The listener hung up, so there is no point finishing."""
+
+
+@contextlib.contextmanager
+def stand_ins(*names):
+    """Empty modules for things an engine's code asks for but never uses here. They aren't installed, which saves space."""
+    import types
+
+    class Empty(types.ModuleType):
+        __path__ = []
+
+        def __getattr__(self, name):
+            if name.startswith("__"):
+                raise AttributeError(name)
+            return None
+    before = set(sys.modules)
+    made = {name: Empty(name) for name in names if name not in before}
+    for name, module in made.items():
+        parent, _, own = name.rpartition(".")
+        if parent in made:
+            setattr(made[parent], own, module)
+    sys.modules.update(made)
+    try:
+        yield
+    finally:
+        for name in made:
+            sys.modules.pop(name, None)
+
+
+def load_kokoro(gone):
+    cores = fast_cores()
+    os.sched_setaffinity(0, cores)
+    import torch
+    torch.set_num_threads(len(cores))
+    os.environ["USE_HUB_KERNELS"] = "0"
+    with stand_ins("segments", "spacy.cli", "spacy.cli.info"):      # another way to spell sounds, and spaCy's commands
+        from kokoro import KModel, KPipeline
+    model_dir = ENGINE_DIR / "kokoro/model"
+    repo = ENGINES["kokoro"]["repo"]
+    model = KModel(repo_id=repo, config=str(model_dir / "config.json"), model=str(model_dir / "kokoro-v1_0.pth")).eval()
+    # Its weights are stored in two parts for training, and put together again for every sentence.
+    # Doing that once gives the same sound with much less memory.
+    for part in model.modules():
+        for hook in list(part._forward_pre_hooks.values()):
+            if type(hook).__name__ == "WeightNorm":
+                torch.nn.utils.remove_weight_norm(part, hook.name)
+        if torch.nn.utils.parametrize.is_parametrized(part):
+            for name in list(part.parametrizations):
+                torch.nn.utils.parametrize.remove_parametrizations(part, name)
+    pipes, after = {}, {}
+
+    def pause_at(made, symbols):
+        """The quietest place in the pause after that many symbols."""
+        ends = made.pred_dur.cumsum(0) * 600            # each step is 600 samples
+        start, end = int(ends[symbols - 1]), int(ends[symbols + 1])     # the full stop and the space after it
+        quiet = made.audio[start:end].abs().unfold(0, 480, 120).mean(1)
+        return start + int(quiet.argmin()) * 120 + 240
+
+    def make(text, voice):
+        lang = voice[0]         # a: American, b: British
+        if lang not in pipes:
+            pipes[lang] = KPipeline(lang_code=lang, repo_id=repo, model=False)
+        pipe, path = pipes[lang], str(model_dir / "voices" / f"{voice}.pt")
+        style = pipe.load_voice(path)
+        with torch.inference_mode():
+            for part in pipe(text, voice=path):
+                if gone():
+                    raise Gone
+                said = part.phonemes.strip()
+                if not said:
+                    continue
+                if len(said) > ALONE:
+                    sound = model(said, style[len(said) - 1], 1)
+                else:
+                    # Kokoro hisses in short sentences made on their own ("Hellos, I'm Emmas").
+                    # So make them with a sentence after them, and cut that off again in the pause.
+                    if said[-1] not in ".!?":
+                        said = said.rstrip(",;:—… ") + "."
+                    if lang not in after:
+                        after[lang] = next(pipe("This is how it sounds.", voice=path)).phonemes.strip()
+                    whole = f"{said} {after[lang]}"
+                    made = model(whole, style[len(whole) - 1], 1, return_output=True)
+                    sound = made.audio[:pause_at(made, sum(c in model.vocab for c in said))]
+                    sound[-240:] *= torch.linspace(1, 0, 240)
+                    sound = torch.cat([sound, torch.zeros(int(ENGINES["kokoro"]["rate"] * 0.3))])
+                yield (sound.clamp(-1, 1) * 32767).to(torch.int16).numpy().tobytes()
+
+    voice = VOICES[chosen_voice()]
+    first = voice["id"] if voice["engine"] == "kokoro" else "bf_emma"
+    if (model_dir / "voices" / f"{first}.pt").exists():
+        for text in ("Ready.", "This makes the first real sentence quick."):
+            list(make(text, first))
+    return make
+
+
+def as_made(work):
+    """Run work(put) in its own thread, and yield each piece of sound as soon as it puts one."""
+    import queue
+    import threading
+    import torch
+    out = queue.Queue()
+
+    def run():
+        try:
+            with torch.inference_mode():
+                work(out.put)
+            out.put(None)
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            out.put(VoiceProblem("the graphics card ran out of memory"))
+        except Exception as e:
+            out.put(e)
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        while (sound := out.get()) is not None:
+            if isinstance(sound, Exception):
+                raise sound
+            yield sound
+    finally:
+        worker.join()
+
+
+def samples(sound):
+    """Sound from a model as the bytes a player takes."""
+    import torch
+    return (sound.clamp(-1, 1) * 32767).to(torch.int16).cpu().numpy().astype("<i2").tobytes()
+
+
+def pitch(wave, rate):
+    """How high a voice speaks, in Hz (the middle of all its voiced moments), or 0 when there is too little to tell."""
+    import numpy as np
+    size, step = rate // 25, rate // 100
+    if len(wave) < 2 * size:
+        return 0
+    parts = np.lib.stride_tricks.sliding_window_view(wave, size)[::step]
+    parts = parts - parts.mean(1, keepdims=True)
+    window = np.hanning(size)
+    alike = np.fft.irfft(np.abs(np.fft.rfft(parts * window, 2 * size)) ** 2)[:, :size]      # how much it repeats itself
+    shape = np.fft.irfft(np.abs(np.fft.rfft(window, 2 * size)) ** 2)[:size]
+    first, last = rate // 420, rate // 65
+    alike = (alike / np.maximum(alike[:, :1], 1e-9) / np.maximum(shape / shape[0], 0.05))[:, first:last]
+    best = alike.max(1)
+    voiced = (best > 0.6) & (np.sqrt((parts ** 2).mean(1)) > 0.012)
+    if voiced.sum() < 6:
+        return 0
+    return float(np.median(rate / (first + (alike >= 0.9 * best[:, None]).argmax(1)[voiced])))
+
+
+def oddness(wave, text, rate, whole):
+    """How far a take is from Aiden's usual calm voice. A laugh or an excited start is much higher, and a hum too long."""
+    import math
+    high = pitch(wave, rate)
+    odd = abs(math.log(high / 145)) if high else 0.5
+    return odd + max(0, too_long((wave.clip(-1, 1) * 32767).astype("<i2").tobytes(), text, rate) - 1.3) if whole else odd
+
+
+def too_long(sound, text, rate):
+    """How many times longer the speech is than a text this short should take. Good ones stay under 1.5."""
+    import numpy as np
+    heard = np.frombuffer(sound, "<i2").astype(np.float32) / 32768
+    step = rate // 50
+    loud = np.flatnonzero(np.sqrt((heard[:len(heard) // step * step].reshape(-1, step) ** 2).mean(1)) > 0.01)
+    seconds = (loud[-1] - loud[0] + 1) / 50 if len(loud) else 0
+    return seconds / (0.35 + 0.07 * spoken_size(text))
+
+
+def spoken_size(text):
+    """How many letters are said, about: numbers as words, and capitals one by one."""
+    size = 0
+
+    def number(m):
+        nonlocal size
+        rest, name, zero = int(m[0].replace(",", "")), 0, True
+        while rest:                 # three digits at a time: hundreds, tens and ones, then "thousand" and so on
+            rest, part = divmod(rest, 1000)
+            tens = part % 100
+            size += (name + 11 * (part > 99) + (0 if not tens else 4 if tens < 10 else 7 if tens < 20 else 10 if tens % 10 else 6)
+                     if part else 0)
+            name, zero = 8, False
+        size += 4 * zero
+        return " "
+    words = re.sub(r"\d{1,3}(?:,\d{3})+|\d{1,12}", number, text)
+    symbols = sum(5 for c in words if c in "%$€£&+=@#")
+    return size + symbols + sum(3 * len(w) if w.isupper() and w not in ("I", "A") else len(w) for w in re.findall(r"[^\W\d_]+", words))
+
+
+def usual_seconds(text, voice="Rupert"):
+    """About how long Rupert and Savannah take for a text. Over 500 good takes, all but a few were within a fifth of it."""
+    pauses = len(re.findall(r"[,;:()–—]", re.sub(r"(?<=\d),(?=\d)", "", text)))
+    return (0.37 + 0.085 * spoken_size(text) + 0.25 * pauses) * (0.88 if voice == "Savannah" else 1)
+
+
+def load_qwen(gone):
+    os.environ["PYTORCH_ALLOC_CONF"] = os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"  # gives memory back
+    import types
+    import numpy as np
+    import torch
+    import transformers
+    from transformers import DynamicCache, GenerationMixin, PreTrainedModel     # noqa: F401 (they look for some of those below)
+    # Only used to listen to recordings, which is never done here.
+    with stand_ins("librosa", "librosa.filters", "onnxruntime", "sox", "soundfile",
+                   "torchaudio", "torchaudio.compliance", "torchaudio.compliance.kaldi"):
+        from qwen_tts import Qwen3TTSModel
+    transformers.logging.set_verbosity_error()          # it would list every weight of the listening part as missing
+    model = Qwen3TTSModel.from_pretrained(str(ENGINE_DIR / "qwen/model"), device_map="cuda:0", dtype=torch.bfloat16,
+                                          attn_implementation="sdpa")
+    talker = model.model.talker
+    small = talker.code_predictor
+    decoder = model.model.speech_tokenizer.model.decoder
+    end = model.model.config.talker_config.codec_eos_token_id
+    end_of_sound = decoder.config.codebook_size - 1
+
+    class Finished(Exception):
+        """The take that was kept is complete."""
+    # Two big parts needn't be on the graphics card. The word list is only looked things up in, so it can stay in
+    # its file. The part that listens to recordings is never used here. He sounds the same without them.
+    from safetensors import safe_open
+    words = safe_open(ENGINE_DIR / "qwen/model/model.safetensors", "pt").get_tensor("talker.model.text_embedding.weight")
+
+    class Words(torch.nn.Module):
+        def forward(self, ids):
+            return words[ids.cpu()].to(ids.device)
+    talker.model.text_embedding = Words()
+    model.model.speech_tokenizer.model.encoder = None
+    torch.cuda.empty_cache()
+    frames, sent, out, kept, asked, again = [], [0], [None], [None], [""], [False]
+
+    def predict(inputs_embeds, max_new_tokens, top_k, temperature, **_):
+        """The model's own inner loop, without the overhead of the general one. Same choices."""
+        cache, x, at, codes = DynamicCache(), inputs_embeds, 0, []
+        for i in range(max_new_tokens):
+            where = torch.arange(at, at + x.shape[1], device=x.device)
+            at += x.shape[1]
+            hidden = small.model(inputs_embeds=small.small_to_mtp_projection(x), past_key_values=cache, use_cache=True,
+                                 cache_position=where, position_ids=where[None]).last_hidden_state
+            score, which = torch.topk(small.lm_head[i](hidden[:, -1]).float() / temperature, top_k)
+            codes.append(which.gather(-1, torch.multinomial(torch.softmax(score, -1), 1)))
+            if i + 1 < max_new_tokens:
+                x = small.model.get_input_embeddings()[i](codes[-1])
+        return types.SimpleNamespace(sequences=torch.cat(codes, -1))
+    small.generate = predict
+
+    def send(last=False):
+        """Turn the newest frames (80 ms each) into sound, with some before them for a seamless join."""
+        new = len(frames) - sent[0]
+        if new <= 0 or not last and new < (6 if sent[0] < 18 else 12):
+            return
+        before = min(FRAMES_BEFORE, sent[0])
+        codes = torch.stack([f[kept[0]] for f in frames[sent[0] - before:]]).T[None]
+        sound = decoder(codes)[..., before * decoder.total_upsample:].flatten().float()
+        sent[0] = len(frames)
+        out[0](samples(sound))
+
+    def choose(over=False):
+        """He starts a text in several ways at once, and the calmest one is kept. On its own, about one in seven of
+        his texts came out excited, and a few began with a laugh. Returns False when it is too early to tell."""
+        every = torch.stack(frames, 1)                  # take, frame, code
+        ends = [int(e.int().argmax()) if e.any() else None for e in (every[:, :, 0] == end).cpu()]
+        short = spoken_size(asked[0]) <= 16             # these are over so soon that they can be judged as a whole
+        if not over and (len(frames) < LISTEN and None in ends or short and ends.count(None) > TAKES // 2 and len(frames) < 40):
+            return False
+        rate, odd = ENGINES["qwen"]["rate"], []
+        waves = decoder(every.clamp(max=end_of_sound).transpose(1, 2)).float().cpu().numpy().reshape(TAKES, -1)
+        for wave, stop in zip(waves, ends):
+            whole = over or stop is not None
+            odd.append(oddness(wave if stop is None else wave[:stop * decoder.total_upsample], asked[0], rate, whole)
+                       + (2 if short and not whole or stop == 0 else 0))
+        if min(odd) > 0.22 and not again[0]:            # about 180 Hz: not one was calm
+            again[0] = True
+            raise Finished
+        kept[0] = odd.index(min(odd))
+        if ends[kept[0]] is not None:
+            del frames[ends[kept[0]]:]
+            raise Finished
+        return True
+
+    def step(_, __, result):
+        if gone():
+            raise Gone
+        codes = result.hidden_states[1]
+        if codes is None:
+            return
+        if kept[0] is not None and int(codes[kept[0], 0]) == end:
+            raise Finished
+        frames.append(codes.clamp(min=0))
+        if kept[0] is not None or choose():
+            send()
+    talker.register_forward_hook(step)      # runs once per frame
+    # The official function turns all frames into sound at the end. That is already done here.
+    model.model.speech_tokenizer.decode = lambda codes: ([np.zeros(1, np.float32)], ENGINES["qwen"]["rate"])
+
+    def make(text, voice):
+        text = re.sub(r"!+(?=\?)|(?<=\?)!+", "", text).replace("!", ".")       # an exclamation mark makes him shout
+
+        def work(put):
+            sent[0], out[0], kept[0], asked[0], again[0] = 0, put, None, text, False
+            while kept[0] is None:
+                frames.clear()
+                try:
+                    # Enough for the slowest reading, so a voice that loses its way stops.
+                    model.generate_custom_voice(text=[text] * TAKES, language="English", speaker=voice, temperature=TEMPERATURE,
+                                                max_new_tokens=40 + 2 * max(len(text), spoken_size(text)))
+                    if kept[0] is None:         # they all finished at the same moment
+                        choose(over=True)
+                    break
+                except Finished:
+                    pass
+            send(last=True)
+            put(bytes(int(ENGINES["qwen"]["rate"] * 0.2) * 2))      # it leaves no pause of its own
+        return as_made(work)
+    list(make("Ready.", "Aiden"))
+    return make
+
+
+def load_zonos(gone):
+    os.environ["PYTORCH_ALLOC_CONF"] = os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    os.environ["USE_HUB_KERNELS"] = "0"         # it would download and run code nobody here has pinned
+    import torch
+    from safetensors.torch import load_file
+    from transformers import AutoConfig, AutoModel, AutoProcessor, StoppingCriteria, Zonos3MiniForConditionalGeneration
+    home = ENGINE_DIR / "zonos"
+    settings = AutoConfig.from_pretrained(home / "codec")
+    settings.encoder_config = None              # that part isn't installed
+    codec = AutoModel.from_pretrained(home / "codec", config=settings, device_map="cuda:0", use_kernels=False).eval()
+    model = Zonos3MiniForConditionalGeneration.from_pretrained(home / "model", device_map="cuda:0", use_kernels=False).eval()
+    reader = AutoProcessor.from_pretrained(home / "model")
+    books, end, hop = model.config.num_codebooks, model.config.audio_stream_eos_id, codec.config.hop_length
+    quiet = torch.tensor(model.config.silence_frame, device="cuda:0")
+    before = model.generation_config.silence_prefill_frames         # quiet frames it starts from
+    voices, across = {}, torch.arange(books, device="cuda:0")
+    rate, word = ENGINES["zonos"]["rate"], model.config.audio_token_id
+
+    def likeness(sound, voice):
+        """How much some sound is like the voice, by the model's own voice print. 1 is the same."""
+        heard = reader.feature_extractor(sound.float().cpu().numpy(), sampling_rate=rate, return_tensors="pt").to("cuda:0")
+        print_ = model.get_speaker_embeddings(*heard.values(), return_dict=True).speaker_embeddings.float().flatten()
+        return float(torch.nn.functional.cosine_similarity(print_, voices[voice]["embedding"].float().to("cuda:0"), dim=0))
+
+    class Speaker(StoppingCriteria):
+        """Looks at each new frame (1/15 s), and turns them into sound while the rest is still being made."""
+
+        def __init__(self, put, voice, text):
+            self.put, self.voice, self.text, self.start, self.end = put, voice, text, None, None
+            self.short_before = 0
+            # Two seconds at first: the least it takes to tell whether this is the right voice.
+            self.sent, self.due, self.tries, self.again, self.finished = before - 1, before + 31, 0, False, False
+
+        def __call__(self, ids, scores, audio_input_ids, **_):
+            if gone():
+                raise Gone
+            if self.start is None:
+                self.start = audio_input_ids.shape[1] - 1 - before
+            self.made = audio_input_ids[0, self.start:]
+            count = len(self.made)
+            if self.end is None and int(self.made[-1, 0]) == end:
+                self.end = count - 1
+            # Each frame is spread over ten rows, one code in each, so the newest nine aren't complete.
+            whole = count - books + 1
+            if self.end is not None and whole >= self.end:
+                self.send(self.end, last=True)
+            elif whole >= self.due:
+                self.send(whole)
+                self.due = whole + max(6, min(whole // 2, 60))
+            if self.again or self.finished:
+                return torch.ones(len(ids), dtype=torch.bool, device=ids.device)
+            return torch.zeros(len(ids), dtype=torch.bool, device=ids.device)
+
+        def send(self, whole, last=False):
+            """Always decoded from the start, because the sound depends on everything before it.
+
+            A frame only sounds right once there is one after it. So the newest waits for the next
+            one, and the last gets quiet frames after it. Without those, the final word is clipped.
+            """
+            rows = torch.arange(whole, device=across.device)[:, None] + across
+            codes = self.made[rows, across].clamp(max=model.config.codebook_size - 1)
+            if last:
+                codes = torch.cat([codes, quiet.repeat(4, 1)])
+            sound = reader._limit(codec.decode(codes.T[None]).audio_values.flatten())
+            until = len(codes) if last else whole - 1
+            early = last and self.skipped(whole)
+            if self.tries < (6 if early else 3) and (early or self.slipped(sound[(before - 1) * hop:min(until, whole) * hop])):
+                self.tries, self.again = self.tries + 1, True
+                print(f"Zonos: {'it stopped too early' if early else 'the voice was wrong'}, so that part was made again.", flush=True)
+                return
+            self.put(samples(sound[self.sent * hop:until * hop]))
+            self.sent, self.finished = until, last
+
+        def skipped(self, whole):
+            """Sometimes it leaves out the end of a text, or a part of it. Then it is done much too soon."""
+            share = (whole - before) * hop / rate / usual_seconds(self.text, self.voice)
+            if share > (0.8 if len(self.text) > 45 else 0.62) or 0.7 < share < self.short_before * 1.05:
+                return False        # long enough, or just as short the second time: then it is simply a quick text
+            self.short_before = share
+            return True
+
+        def slipped(self, sound):
+            """About one sentence in 150 comes out in a stranger's voice. In 640 takes, these limits told them all apart."""
+            recent = sound[-3 * rate:]
+            for seconds, least in ((3, 0.45), (2, 0.34), (1.5, 0.3)):
+                if len(recent) >= seconds * rate:
+                    return likeness(recent, self.voice) < least
+            return False            # too short to tell
+
+        def go_on(self, given):
+            """What to give the model to try again from the last sound that was sent."""
+            stopped, self.again, self.end = self.end, False, None
+            if self.sent < before:
+                self.start, self.due = None, before + 31
+                return given
+            # Never with the signal that it had finished, or it would finish again right away.
+            kept = self.made[:self.sent + books - 1 if stopped is None else min(self.sent + books - 1, stopped)]
+            self.due = self.sent + 31
+            more = lambda name, value: torch.cat([given[name], torch.full((1, len(kept)), value, device="cuda:0").to(given[name])], 1)
+            return {"input_ids": more("input_ids", word), "attention_mask": more("attention_mask", 1),
+                    "audio_input_ids": torch.cat([given["audio_input_ids"], kept[None]], 1),
+                    "audio_input_ids_mask": more("audio_input_ids_mask", 1), "silence_prefill_frames": 0}
+
+    def make(text, voice):
+        def work(put):
+            if voice not in voices:
+                voices[voice] = load_file(home / "model/voices" / f"{voice}.safetensors")
+            asked = [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": text}]}]
+            given = reader.apply_chat_template(asked, tokenize=True, return_dict=True, processor_kwargs={
+                "language": "en", "speaker_audio_codes": [voices[voice]["codes"]]}).to("cuda:0")
+            speaker, now = Speaker(put, voice, text), given
+            while True:
+                # Enough for the slowest reading, so a voice that loses its way stops.
+                model.generate(**now, stopping_criteria=[speaker], max_new_tokens=80 + 3 * max(len(text), spoken_size(text)))
+                if not speaker.again:
+                    break
+                now = speaker.go_on(given)
+            if not speaker.finished:
+                speaker.tries = 6
+                speaker.send(len(speaker.made) - books + 1, last=True)
+        return as_made(work)
+
+    first = VOICES[chosen_voice()]
+    first = first["id"] if first["engine"] == "zonos" else None
+    for v in VOICES.values():
+        if v["engine"] == "zonos" and first in (None, v["id"]) and (home / "model/voices" / f"{v['id']}.safetensors").exists():
+            list(make("This makes the first real sentence quick.", v["id"]))
+            break
+    return make
+
+
+def at_rate(sound, have, want):
+    """The same sound with another number of samples a second."""
+    import numpy as np
+    wave = np.frombuffer(sound, "<i2").astype(np.float32)
+    count = round(len(wave) * want / have)
+    if have == want or not count:
+        return sound
+    tones = np.fft.rfft(wave)
+    tones.resize(count // 2 + 1, refcheck=False)
+    return np.clip(np.fft.irfft(tones, count) * (count / len(wave)), -32768, 32767).astype("<i2").tobytes()
+
+
+def short_of_memory():
+    """True when another program, such as a game, has nearly filled the graphics card."""
+    import torch
+    return torch.cuda.mem_get_info()[0] < 1000 << 20
+
+
+def serve(engine):
+    """Keep one engine loaded and answer requests until it has been idle."""
+    import threading
+    own = ENGINE_DIR / engine / "own-cache"         # so removing the engine leaves nothing behind
+    os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", DO_NOT_TRACK="1", HF_HOME=str(own / "hf"),
+                      XDG_CACHE_HOME=str(own), CUDA_CACHE_PATH=str(own / "cuda"), NUMBA_CACHE_DIR=str(own / "numba"),
+                      MPLCONFIGDIR=str(own / "mpl"))
+    RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path, failed = RUN / f"{engine}.sock", RUN / f"{engine}.failed"
+    only = open(RUN / f"{engine}.lock", "w")
+    try:
+        fcntl.flock(only, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return                  # already running
+    card = open(RUN / "card.lock", "w")
+    if engine in ON_CARD:
+        fcntl.flock(card, fcntl.LOCK_EX)        # wait until the other one is really gone
+    (RUN / f"{engine}.pid").write_text(str(os.getpid()))
+    current = [None]
+
+    def hung_up(conn):
+        try:
+            return conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+
+    try:
+        make = {"kokoro": load_kokoro, "qwen": load_qwen, "zonos": load_zonos}[engine](lambda: current[0] is not None and hung_up(current[0]))
+    except Exception as e:
+        failed.write_text(f"it couldn't load ({type(e).__name__})")
+        raise
+    give_back_memory()
+    turn, used = threading.Lock(), [time.monotonic()]
+
+    def answer(conn):
+        with conn:
+            try:
+                ask = json.loads(conn.makefile("rb").readline() or b"{}")
+                own = ENGINES[engine]["rate"]
+                for piece in ask.get("pieces", ()):
+                    with turn:
+                        if hung_up(conn):
+                            return
+                        current[0] = conn
+                        try:
+                            for sound in make(piece, ask["voice"]):
+                                sound = at_rate(sound, own, ask.get("rate") or own)
+                                conn.sendall(json.dumps({"bytes": len(sound)}).encode() + b"\n" + sound)
+                        finally:
+                            current[0] = None
+                            used[0] = time.monotonic()
+                    conn.sendall(b'{"done": true}\n')
+            except (Gone, ConnectionError):
+                pass
+            except Exception as e:
+                print(f"{engine}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+                why = str(e) if isinstance(e, VoiceProblem) else f"something went wrong ({type(e).__name__})"
+                try:
+                    conn.sendall(json.dumps({"error": why}).encode() + b"\n")
+                except OSError:
+                    pass
+            used[0] = time.monotonic()
+
+    path.unlink(missing_ok=True)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(path))
+    path.chmod(0o600)
+    listener.listen(8)
+    listener.settimeout(min(5, IDLE_SECONDS))
+    spare = False           # memory left over from speaking
+    print(f"{ENGINES[engine]['name']} is ready.", flush=True)
+    while True:
+        try:
+            conn, _ = listener.accept()
+            conn.settimeout(None)
+            used[0], spare = time.monotonic(), True
+            threading.Thread(target=answer, args=(conn,), daemon=True).start()
+        except TimeoutError:
+            cfg = config()
+            stay = engine == "kokoro" and cfg["enabled"] and VOICES[chosen_voice(cfg)]["engine"] == engine
+            idle = time.monotonic() - used[0]
+            if spare and idle > 4 and not turn.locked():
+                spare = False
+                give_back_memory()
+            if not stay and not turn.locked() and (
+                    idle > IDLE_SECONDS or engine in ON_CARD and (
+                        idle > 10 and short_of_memory() or idle > 60 and VOICES[chosen_voice(cfg)]["engine"] != engine)):
+                path.unlink(missing_ok=True)
+                return
+
+
+# -------------------------------------------------------------------- speaking
+
+def player(rate=24000):
+    if shutil.which("pw-cat"):
+        return ["pw-cat", "-p", "--raw", "--rate", str(rate), "--channels", "1", "--format", "s16", "-"]
+    if shutil.which("paplay"):
+        return ["paplay", "--raw", f"--rate={rate}", "--channels=1", "--format=s16le"]
+    if shutil.which("aplay"):
+        return ["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-c", "1", "-r", str(rate)]
+    return None
+
+
+def speak_now(text, cfg, voice=None, more=None):
+    """Speak in this process, blocking until done. Returns (success, details for the history).
+
+    For a reply that is still being written, more() waits for its next part and
+    returns None at the end.
+    """
+    import queue
+    import threading
+    started = time.time()
+    voice = voice if voice in VOICES else chosen_voice(cfg)
+    order = [v for v in dict.fromkeys([voice, *STAND_INS]) if voice_installed(v)]
+    if not order or not player():
+        why = "no audio player found (pw-cat, paplay or aplay)" if order else "no voice is installed"
+        print(f"claude-aloud: {why}", file=sys.stderr)
+        return False, why
+    speed = cfg["speed"]
+    sounds, problems, used, idle, rate = queue.Queue(), {}, [], [0.0], [None]
+
+    def fetch():
+        part, first = text, 140
+        while part is not None:
+            if not make(split_text(part, first=first)):
+                return sounds.put(False)
+            asked = time.time()
+            part, first = more() if more else None, 400
+            idle[0] += time.time() - asked
+        sounds.put(True)
+
+    def make(pieces):
+        made = 0
+        if order and VOICES[order[0]]["engine"] == "zonos":
+            pieces = together(pieces)
+        for v in list(order):
+            try:
+                for sound in request(v, pieces[made:], rate[0]):
+                    if sound is None:
+                        made += 1
+                        continue
+                    if v not in used:
+                        used.append(v)
+                    rate[0] = rate[0] or ENGINES[VOICES[v]["engine"]]["rate"]
+                    sounds.put(sound)
+                break
+            except (VoiceProblem, OSError, ValueError) as e:
+                problems[v] = str(e)
+                order.remove(v)         # for the rest of this reply too
+        return made == len(pieces)
+    threading.Thread(target=fetch, daemon=True).start()
+    # Aiden makes sound only somewhat faster than he speaks, so at high speeds he needs a head start.
+    lead, voiced = 0, order[0]
+    if VOICES[voiced]["engine"] == "qwen" and speed > 1.4:
+        lead = int(min(len(text) / 15 * (1 - 1.4 / speed), 6) * ENGINES["qwen"]["rate"]) * 2
+    out = into = None
+    first, waiting, ends, gaps = 0, [], 0.0, 0.0
+    while True:
+        sound = sounds.get()
+        last = isinstance(sound, bool)
+        if not last:
+            waiting.append(sound)
+        if out is None and waiting and (last or sum(map(len, waiting)) >= lead):
+            out = subprocess.Popen(player(rate[0]), stdin=subprocess.PIPE)
+            into = changer(speed, out.stdin, rate[0]) if abs(speed - 1) >= 0.01 else out
+            if into is not out:
+                out.stdin.close()       # only the speed changer writes to it now
+            ends = time.time()
+            first = ends - started
+        try:
+            while out and waiting:
+                now = time.time()
+                if now > ends + 0.05:
+                    gaps += now - ends      # the player had run out of sound
+                ends = max(now, ends) + len(waiting[0]) / 2 / rate[0] / speed
+                into.stdin.write(waiting.pop(0))
+                into.stdin.flush()
+        except BrokenPipeError:
+            last, sound = True, False
+        if last:
+            break
+    ok = sound is True
+    if out:
+        try:
+            into.stdin.close()
+        except BrokenPipeError:
+            pass
+        ok = into.wait() == 0 and out.wait() == 0 and ok
+    standin = RUN / "standin"       # shown in the settings window
+    if voice in problems:
+        print(f"claude-aloud: {VOICES[voice]['name']}: {problems[voice]}", file=sys.stderr)
+    if voice in problems and used:
+        standin.write_text(json.dumps({"for": voice, "used": used[-1], "why": problems[voice]}))
+    elif used:
+        standin.unlink(missing_ok=True)
+    names = " then ".join(VOICES[v]["name"] for v in used) or VOICES[voice]["name"]
+    detail = f"{names}, first sound after {first:.1f} s" if out else names
+    gaps -= idle[0]             # waiting for Claude to write is no fault
+    if gaps > 0.1:
+        detail += f", waited {gaps:.1f} s for sound"
+    if voice in problems:
+        detail += f" ({VOICES[voice]['name']}: {problems[voice]})"
+    return ok, detail
+
+
+PATIENCE = 20       # seconds to wait for Claude to write on, before letting go of the player and the stop key
+
+
+def speaker():
+    """Speak what say() hands over, one after another, then quit when nothing is left."""
+    import queue
+    import threading
+    path, waiting, side = RUN / "speaker.sock", [], None
+    path.unlink(missing_ok=True)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(path))
+    path.chmod(0o600)
+    listener.listen(16)
+    now = [None]
+
+    growing = {}            # replies still being written -> their next parts
+
+    def take(conn):
+        with conn, conn.makefile("rb") as f:
+            item = json.loads(f.readline())
+            reply = item.get("reply")
+            if reply in growing:
+                growing[reply].put(item["text"] or None)
+                if item["last"]:
+                    growing.pop(reply).put(None)
+            elif item["text"]:
+                if reply and not item["last"]:
+                    growing[reply] = queue.Queue()
+                waiting.append(item)
+            conn.sendall(b"ok\n")
+
+    def more(item):
+        """What to call for the rest of a reply, or None if it is all there."""
+        parts = growing.get(item.get("reply"))
+
+        def wait():
+            try:
+                part = parts.get(timeout=PATIENCE)
+                while part is not None and not parts.empty() and parts.queue[0] is not None:
+                    part += parts.get()         # together they sound better
+            except queue.Empty:
+                part = None                     # a later part starts afresh
+            if part is None:
+                growing.pop(item["reply"], None)
+            else:
+                item["text"] += part
+            return part
+        return parts and wait
+
+    def listen():
+        while True:
+            take(listener.accept()[0])
+
+    def stopped(*_):
+        for item in [now[0]] * bool(now[0]) + waiting:
+            note(item["source"], len(item["text"]), "stopped early" if item is now[0] else "not started: stopped")
+        if not speaking():          # false when another reading has already begun
+            claim_key(False)
+        os._exit(0)
+    signal.signal(signal.SIGTERM, stopped)
+    take(listener.accept()[0])
+    threading.Thread(target=listen, daemon=True).start()
+    claim_key(True)
+    ok = True
+    while True:
+        if not waiting:
+            with Lock():                # say() holds this while handing over
+                if not waiting:
+                    claim_key(False)
+                    path.unlink(missing_ok=True)
+                    if (RUN / "pid").exists() and (RUN / "pid").read_text() == str(os.getpid()):
+                        (RUN / "pid").unlink()
+                    return ok
+        # Finish one side of a page before turning to the other.
+        item = next((i for i in waiting if side and i["side"] == side), waiting[0])
+        now[0] = item
+        waiting.remove(item)
+        side = item["side"]
+        ok, detail = speak_now(item["text"], config(), item["voice"], more(item))
+        note(item["source"], len(item["text"]), ("played to the end: " if ok else "failed: ") + detail)
+        now[0] = None
+
+
+class Lock:
+    """Serialises starting and stopping speech between the hook and the watcher."""
+    def __enter__(self):
+        RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.f = open(RUN / "lock", "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *_):
+        self.f.close()
+
+
+def note(source, length, outcome):
+    """Keep a short local history of what was spoken, never the words."""
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        f = DATA / "spoken.log"
+        if f.exists() and f.stat().st_size > 200_000:
+            f.write_text("".join(f.read_text().splitlines(True)[-1000:]))
+        with open(f, "a") as out:
+            out.write(f"{time.strftime('%F %T')}  {source:<12}  {length:>6} characters  {outcome}\n")
+    except OSError as e:
+        print(f"claude-aloud: {e}", file=sys.stderr)
+
+
+def speaking():
+    try:
+        return _is_speaker(int((RUN / "pid").read_text()))
+    except (OSError, ValueError):
+        return False
+
+
+def _is_speaker(pid):
+    try:
+        return b"_speak" in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+
+
+def stops():
+    """How often speech has been stopped. A growing reply goes quiet for good when this changes."""
+    try:
+        return int((RUN / "stops").read_text())
+    except (OSError, ValueError):
+        return 0
+
+
+def _stop():
+    (RUN / "stops").write_text(str(stops() + 1))
+    f = RUN / "pid"
+    try:
+        pid = int(f.read_text())
+    except (OSError, ValueError):
+        return False
+    f.unlink(missing_ok=True)
+    if not _is_speaker(pid):
+        return False
+    try:
+        os.killpg(pid, signal.SIGTERM)   # the speaker leads its own group
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def stop():
+    with Lock():
+        return _stop()
+
+
+SWITCHES = {"chat page": "read_chat", "code page": "read_code", "hook": "read_code", "project page": "read_project"}
+
+
+def say(text, source, force=False, voice=None, side=None):
+    """Speak in the background, after whatever is being spoken. With force, right now instead."""
+    cfg = config()
+    if not (force or cfg["enabled"] and cfg.get(SWITCHES.get(source), True)):
+        note(source, len(text), "silent: turned off")
+        return
+    if not installed_voices():
+        note(source, len(text), "silent: no voice installed")
+        return
+    text = respell(clean(text), cfg["say_as"])
+    if cfg["max_chars"] and len(text) > cfg["max_chars"]:
+        text = text[:cfg["max_chars"]].rsplit(" ", 1)[0] + ". The rest is on screen."
+    if not text:
+        return
+    digest = hashlib.sha256(re.sub(r"\W+", "", text).encode()).hexdigest()
+    with Lock():
+        last = RUN / "last"
+        # The hook and the watcher may both see one reply: say it once.
+        if not force and last.exists() and last.read_text() == digest and time.time() - last.stat().st_mtime < 30:
+            return
+        last.write_text(digest)
+        if force:
+            _stop()
+        return hand_over({"text": text, "source": source, "voice": voice, "side": side})
+
+
+def hand_over(item):
+    """Give the speaker something to say, starting one if needed. Returns its process if this did. Needs the lock."""
+    p, item = None, json.dumps(item).encode() + b"\n"
+    if not speaking():
+        (RUN / "speaker.sock").unlink(missing_ok=True)
+        with open(RUN / "log", "w") as log:
+            p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_speak"], stdin=subprocess.DEVNULL,
+                                 stdout=log, stderr=log, start_new_session=True, cwd="/")
+        (RUN / "pid").write_text(str(p.pid))
+    for _ in range(200):
+        s = connect("speaker")
+        if s:
+            with s:
+                s.sendall(item)
+                s.recv(3)
+            break
+        if p and p.poll() is not None:
+            break
+        time.sleep(0.02)
+    return p
+
+
+class EarlyReader:
+    """Speaks one reply while it is being written.
+
+    It hands over a sentence, list item or heading once something follows it, so
+    text that is still changing is never read. What has been said is remembered
+    by its letters and digits only: Markdown that turns into bold or a list
+    changes nothing about those.
+    """
+    def __init__(self, source, name):
+        self.source, self.name = source, name
+        self.stops, self.said = stops(), ""
+        self.spoke = self.over = self.fresh_line = False
+        self.text, self.since = None, 0.0
+
+    def position(self, text):
+        """Where the unspoken text begins, or None while it can't be told."""
+        def after(count):
+            for m in re.finditer(r"[^\W_]", text):
+                count -= 1
+                if count == 0:
+                    end = re.compile(r"[^\w\s]*").match(text, m.end())     # closing marks belong to it
+                    return end.end()
+            return 0 if count == 0 else None
+        if not self.said:
+            return 0
+        letters = letters_of(text)
+        if letters.startswith(self.said):
+            return after(len(self.said))
+        # Something earlier was rewritten, or scrolled out of the page: find the last words said.
+        for size in (60, 30, 12):
+            tail = self.said[-size:]
+            if len(tail) == size and (at := letters.rfind(tail)) >= 0:
+                return after(at + size)
+        return None
+
+    def update(self, text, now, finished=False):
+        """Hand over what is ready. text is all of the reply so far."""
+        previous = self.text or ""
+        if text != previous:
+            self.text, self.since = text, now
+        if self.over or stops() != self.stops:
+            self.over = True
+            return
+        start = self.position(text)
+        if start is None:
+            if finished:
+                self.send("", True)
+            return
+        rest = text[start:]
+        if finished:
+            end = len(rest)
+        else:
+            ends = [e for e, _ in sentences(rest)]
+            end = ends[-1] if ends else 0
+            if re.search(r"[.!?…:][\"')\]”’]*\s*$", rest) and now - self.since >= 1.5:
+                end = len(rest)                 # Claude paused after a whole sentence
+        if not finished and previous[:start + end] != text[:start + end]:
+            return          # it must look the same twice: pages show odd things for a moment
+        ready = rest[:end]
+        if letters_of(ready) or finished:
+            before = text[:start].rstrip(" ")
+            self.fresh_line = before.endswith("\n") or ready.lstrip(" ").startswith("\n")
+            self.said = letters_of(text[:start + end])
+            self.send(ready, finished)
+
+    def send(self, text, last):
+        cfg = config()
+        if not (cfg["enabled"] and cfg[SWITCHES[self.source]]):
+            self.over = True
+            return
+        spoken = respell(clean(text), cfg["say_as"])
+        if spoken and self.spoke:
+            spoken = ("\n" if self.fresh_line else " ") + spoken
+        if last:
+            self.over = True
+        if not (spoken or last and self.spoke) or not installed_voices():
+            return
+        with Lock():
+            if stops() != self.stops:
+                self.over = True
+                return
+            self.spoke = True
+            hand_over({"text": spoken, "source": self.source, "voice": None, "side": None, "reply": self.name, "last": last})
+
+
+def letters_of(text):
+    return re.sub(r"[\W_]+", "", text)
+
+
+# --------------------------------------------------------- Code tab (hooks)
+
+def hook():
+    """Runs inside Claude Code. Must never fail loudly or print to stdout."""
+    try:
+        event = json.load(sys.stdin)
+        name = event.get("hook_event_name")
+        if name in HOOK_EVENTS and run_by_project(event):
+            if name == "Stop":
+                note("hook", len(event.get("last_assistant_message") or ""), "silent: session run by a project")
+        elif name == "Stop":
+            text = event.get("last_assistant_message") or ""
+            if not on_page(text):
+                say(text, "hook")
+        elif name == "UserPromptSubmit":
+            stop()
+            cfg = config()
+            if cfg["enabled"] and cfg["read_code"]:
+                warm_up()
+    except Exception as e:
+        print(f"claude-aloud: {e}", file=sys.stderr)
+
+
+def word_marks(text):
+    """Fingerprints of the words, to compare texts without keeping them."""
+    return [hashlib.sha256(w.encode()).hexdigest()[:12] for w in re.findall(r"\w{4,}", text.lower())]
+
+
+def on_page(text):
+    """True when the page reader is speaking this reply already."""
+    cfg, page = config(), RUN / "page"
+    if not cfg["progress"]:
+        return False
+    for _ in range(4):          # the page may be a moment behind
+        try:
+            if time.time() - page.stat().st_mtime < 5:
+                words, there = word_marks(clean(text)[:600]), set(page.read_text().split())
+                if words and sum(w in there for w in words) >= 0.6 * len(words):
+                    return True
+        except OSError:
+            return False
+        time.sleep(0.3)
+    return False
+
+
+def run_by_project(event):
+    """True in a session that a claude.ai project drives on this computer.
+
+    Its final messages are not what the project's page shows. Claude Code marks
+    each message sent to such a session with projectsSession in the transcript.
+    """
+    # The first prompt may arrive before the transcript is written.
+    if re.match(r'\s*<(relay from|wake reason)="', event.get("prompt") or ""):
+        return True
+    try:
+        with open(event.get("transcript_path") or "") as f:
+            for line in f:
+                if '"projectsSession"' in line:
+                    entry = json.loads(line)
+                    if entry.get("type") == "user" and entry.get("projectsSession") is True:
+                        return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+HOOK_EVENTS = ("Stop", "UserPromptSubmit")
+
+
+def edit_hooks(add):
+    try:
+        raw = SETTINGS.read_text()
+        settings = json.loads(raw)
+    except FileNotFoundError:
+        if not add:
+            return
+        raw, settings = None, {}
+    except ValueError as e:
+        sys.exit(f"{SETTINGS} is not valid JSON ({e}). I left it alone; fix it and run this again.")
+    hooks = settings.setdefault("hooks", {})
+    for ev in HOOK_EVENTS:
+        groups = []
+        for g in hooks.get(ev, []):
+            mine = [h for h in g.get("hooks", []) if str(BIN) in h.get("command", "")]
+            rest = [h for h in g.get("hooks", []) if h not in mine]
+            if rest or not mine:
+                groups.append({**g, "hooks": rest} if mine else g)
+        if add:
+            groups.append({"hooks": [{"type": "command", "command": f'"{BIN}" hook', "timeout": 10}]})
+        if groups:
+            hooks[ev] = groups
+        else:
+            hooks.pop(ev, None)
+    if not hooks:
+        settings.pop("hooks")
+    new = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+    if raw is not None and json.loads(raw) == settings:
+        return
+    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    if raw is not None:
+        backup = SETTINGS.with_name(f"settings.json.before-claude-aloud-{time.strftime('%Y%m%d-%H%M%S')}")
+        backup.write_text(raw)
+        print(f"  Saved a copy of your settings as {backup}")
+    # Write through a symlink, if settings.json is one, rather than replace it.
+    SETTINGS.write_text(new)
+
+
+# ------------------------------------------------------ Chat tab (watcher)
+
+def load_atspi():
+    try:
+        import gi
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+    except (ImportError, ValueError):
+        sys.exit("The Chat reader needs: sudo pacman -S --needed python-gobject at-spi2-core")
+    Atspi.init()
+    Atspi.set_timeout(1500, 3000)
+    return Atspi
+
+
+def enable_accessibility():
+    """Apps publish their text only while the session says a reader is running."""
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    for prop in ("IsEnabled", "ScreenReaderEnabled"):
+        try:
+            bus.call_sync("org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", "Set",
+                          GLib.Variant("(ssv)", ("org.a11y.Status", prop, GLib.Variant("b", True))),
+                          None, 0, 3000, None)
+        except GLib.Error as e:
+            # Some versions of the accessibility service have no ScreenReaderEnabled.
+            if prop == "IsEnabled":
+                raise
+            print(f"claude-aloud: {prop} not set: {e.message}", file=sys.stderr)
+
+
+BLOCKS = {"paragraph", "heading", "list item", "block quote", "table row", "section", "list", "table"}
+PROSE_TAGS = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "table", "blockquote", "pre"}
+STOP_NAMES = ("stop", "stop response", "stop generating")
+SKIP = {"push button", "button", "toggle button", "image", "menu", "tool tip"}
+
+
+class Tree:
+    """Small read-only helpers over the accessibility tree. Nodes can vanish."""
+    marking = False             # put MARK in the text where the highlight begins
+
+    def __init__(self, atspi):
+        self.a = atspi
+        self.old = {}           # older message -> (when it was read, what it said)
+        self.pages = -9, []     # when the app was looked over, its pages
+        self.apps = None, [], 0         # what was running, Claude among it, when that was looked up
+        self.lists = None, 0, [], [], None      # a project page, when it was looked over, its message lists,
+                                                # the boxes they sit in, what a glance saw then
+        self.around = {}        # page -> (its newest message, the boxes that one sits in)
+
+    def safe(self, fn, default=None):
+        try:
+            v = fn()
+            return default if v is None else v
+        except Exception:
+            return default
+
+    def role(self, n):
+        return self.safe(n.get_role_name, "")
+
+    def name(self, n):
+        return self.safe(n.get_name, "")
+
+    def attrs(self, n):
+        return self.safe(n.get_attributes, {})
+
+    def kids(self, n):
+        self.safe(n.clear_cache_single)     # cached children go stale as a page changes
+        for i in range(self.safe(n.get_child_count, 0)):
+            c = self.safe(lambda: n.get_child_at_index(i))
+            if c is not None:
+                yield c
+
+    def documents(self, app_name):
+        """Visible web pages belonging to the app."""
+        from gi.repository import GLib
+        for _ in range(500):
+            if not GLib.MainContext.default().iteration(False):     # apps that opened or closed
+                break
+        showing = lambda n: (st := self.safe(n.get_state_set)) and st.contains(self.a.StateType.SHOWING)
+        now = time.monotonic()
+        if now - self.pages[0] < 2:         # new pages are looked for every 2 seconds
+            yield from filter(showing, self.pages[1])
+            return
+        self.pages = now, []
+        desk = self.a.get_desktop(0)
+        self.safe(desk.clear_cache_single)
+        count = self.safe(desk.get_child_count, 0)
+        running = count, self.safe(lambda: desk.get_child_at_index(count - 1))
+        if running != self.apps[0] or not self.apps[1] or now - self.apps[2] > 10:      # an app opened or closed
+            mine = lambda name: app_name.lower() in name and "aloud" not in name        # not our own window
+            self.apps = running, [app for app in self.kids(desk) if mine(self.name(app).lower())], now
+        for app in self.apps[1]:
+            stack = [app]
+            while stack:
+                n = stack.pop()
+                self.attrs(n)       # Chromium builds its tree only once this is asked for
+                if self.role(n) == "document web":
+                    self.pages[1].append(n)
+                    if showing(n):
+                        yield n
+                    continue
+                stack.extend(self.kids(n))
+
+    def path(self, doc):
+        """The page's address on claude.ai, such as chat/<id>, or ''."""
+        u = urlsplit(self.safe(lambda: self.a.Document.get_document_attribute_value(doc, "URI"), ""))
+        return u.path.strip("/") if u.hostname == "claude.ai" else ""
+
+    def glance(self, boxes):
+        """A quick look at some parts of a page: it changes when something is added to one. None without any.
+
+        This asks a few questions, where reading the page takes hundreds.
+        """
+        seen = []
+        for n in boxes:
+            self.safe(n.clear_cache_single)
+            count = self.safe(n.get_child_count, 0)
+            seen.append((count, self.safe(lambda: n.get_child_at_index(count - 1)) if count else None))
+        return seen or None
+
+    def boxes(self, doc, n):
+        """Everything a part of a page sits in."""
+        found, n = [], self.safe(n.get_parent)
+        while n is not None and n != doc and len(found) < 60:
+            found.append(n)
+            n = self.safe(n.get_parent)
+        return found
+
+    def where_new(self, doc, path):
+        """The parts of a page where messages and threads get added, as far as known."""
+        if path.startswith("epitaxy/project"):
+            return self.lists[3] if self.lists[0] is doc else []
+        return self.around.get(doc, (None, []))[1]
+
+    def scan_page(self, doc, every=False):
+        """Read the newest reply on a Chat page or a Code page (claude.ai/epitaxy).
+
+        Each message there is an article. The user's hold a message bubble;
+        Claude's hold a "group/message-row" box. Reads from the end back to the
+        user's last message. Returns (reply or None, Stop showing, that message).
+        The reply is Claude's last message, or with every, all since the user's.
+        """
+        busy, reply, stack, newest = False, None, [doc], None
+        while stack:
+            n = stack.pop()
+            role = self.role(n)
+            if "button" in role:
+                busy = busy or self.name(n).strip().lower() in STOP_NAMES
+            elif role == "article":
+                if newest is None:
+                    newest = n
+                    if self.around.get(doc, (None,))[0] != n:
+                        if len(self.around) > 20:
+                            self.around.clear()
+                        self.around[doc] = n, self.boxes(doc, n)
+                bubble, row = self.message_parts(n)
+                if bubble is not None:
+                    return reply, busy, tidy(self.text(bubble))
+                if row is not None and (every or reply is None):
+                    text = tidy("".join(self.prose(row)))
+                    reply = "\n".join(t for t in (text, reply) if t) or None
+            else:
+                stack.extend(self.kids(n))      # last child is visited first
+        if newest is None:
+            self.around.pop(doc, None)
+        return reply, busy, None
+
+    def feeds(self, doc):
+        """Message lists on a project page: [(side, [(from user?, text), ...]), ...].
+
+        The side is "chat" for the project's own chat and "thread" for a panel
+        beside it. The chat sits in the page's tiles, in a box that styles the
+        overview feed. A thread's panel is a landmark of its own outside them.
+        """
+        now = time.monotonic()
+        self.old = {k: v for k, v in self.old.items() if now - v[0] < 60}
+        page, when, lists, boxes, seen = self.lists
+        if page is doc and now - when < 6 and self.glance(boxes) == seen:      # else look over the whole page
+            out = [(side, self.feed(n)) for side, n in lists]
+            if out and all(feed for _, feed in out):
+                return out
+        out, lists, stack = [], [], [(doc, "thread")]
+        while stack:
+            n, side = stack.pop()
+            role = self.role(n)
+            if "button" in role:
+                continue
+            classes = self.attrs(n).get("class", "")
+            if "data-overview-feed" in classes or "tiles-shell" in classes.split():
+                side = "chat"
+            elif role == "landmark":
+                side = "thread"
+            messages = False
+            for k in self.kids(n):
+                if self.role(k) == "article":
+                    messages = True
+                else:
+                    stack.append((k, side))
+            if messages and (feed := self.feed(n)):
+                out.append((side, feed))
+                lists.append((side, n))
+        boxes = [n for _, n in lists]
+        for n in tuple(boxes):
+            boxes += [b for b in self.boxes(doc, n) if b not in boxes]
+        self.lists = doc, now, lists, boxes, self.glance(boxes)
+        return out
+
+    def feed(self, n):
+        """The messages in a list: [(from the user?, text), ...]."""
+        for _ in range(4):
+            parts = list(self.kids(n))
+            self.safe(n.clear_cache_single)
+            if len(parts) == self.safe(n.get_child_count, 0) and (not parts or parts[0] == self.safe(lambda: n.get_child_at_index(0))):
+                break           # else the page changed meanwhile, and a message may have been skipped
+        messages = [k for k in parts if self.role(k) == "article"]
+        found = [self.message(k, i < len(messages) - 2) for i, k in enumerate(messages)]
+        return [m for m in found if m]
+
+    def message(self, article, older):
+        """(from the user?, its text), or None. Older ones hardly change, so they are read again only now and then."""
+        now = time.monotonic()
+        if older and article in self.old and now - self.old[article][0] < 30:
+            return self.old[article][1]
+        bubble, row = self.message_parts(article)
+        said = None
+        if bubble is not None:
+            said = True, tidy(self.text(bubble))
+        elif row is not None and self.signed(row):
+            said = False, tidy("".join(self.prose(row)))
+        if older:
+            self.old[article] = now, said
+        return said
+
+    def signed(self, row):
+        """Claude's own messages carry a hidden heading that says who wrote them.
+
+        Copies of the user's messages and notes between sessions, which a thread
+        shows as forwarded, have none.
+        """
+        return any(self.role(k) == "heading" and "sr-only" in self.attrs(k).get("class", "").split() for k in self.kids(row))
+
+    def message_parts(self, article):
+        # On Chat pages the article itself is also a "group/message-row".
+        row, stack = None, list(self.kids(article))
+        while stack:
+            n = stack.pop()
+            classes = self.attrs(n).get("class", "").split()
+            if "cds-message-bubble" in classes:
+                return n, None
+            if row is None and "group/message-row" in classes and "group/msg" not in classes:
+                row = n
+            if self.role(n) == "section":
+                stack.extend(self.kids(n))
+        return None, row
+
+    def prose(self, n):
+        """Written text only: no hidden labels, cards, buttons or tool output."""
+        for k in self.kids(n):
+            at, role = self.attrs(k), self.role(k)
+            classes = at.get("class", "").split()
+            if "sr-only" in classes or "cds-card" in classes or role in SKIP or role in ("panel", "tool bar"):
+                continue
+            if at.get("tag") in PROSE_TAGS:
+                yield self.text(k)
+            elif role == "section":
+                yield from self.prose(k)
+
+    def text(self, n):
+        role, attrs = self.role(n), self.attrs(n)
+        if role in SKIP:
+            return ""
+        if attrs.get("tag") == "pre":
+            mark = MARK if self.marking and self.highlighted(n) else ""
+            self.marking = self.marking and not mark
+            return f"\n{mark}Code block skipped.\n"
+        kids = list(self.kids(n))
+        if kids:
+            body = "".join(self.text(k) for k in kids)
+        else:
+            count = self.safe(lambda: self.a.Text.get_character_count(n), 0)
+            body = self.safe(lambda: self.a.Text.get_text(n, 0, count), "") or self.name(n)
+            if self.marking and (part := self.highlighted(n)):
+                body = body[:part[0]] + MARK + body[part[0]:]
+                self.marking = False
+        if role in ("table cell", "table column header", "table row header", "column header", "row header"):
+            return body.strip() + ", "
+        return f"\n{body}\n" if role in BLOCKS else body
+
+    # What the user has highlighted. Every piece of text on a page tells which part of it is.
+    def highlighted(self, n):
+        """The highlighted stretch of a node, or None."""
+        if not self.safe(lambda: self.a.Text.get_n_selections(n), 0):
+            return None
+        part = self.safe(lambda: self.a.Text.get_selection(n, 0))
+        return part and (part.start_offset, part.end_offset)
+
+    def highlight(self, doc):
+        """What is highlighted on a page: ("message", its text with MARK where the highlight begins),
+        ("words", just those words) or None."""
+        if not self.highlighted(doc):
+            return None
+        stack, article = [doc], None
+        while stack and article is None:            # the first message it touches
+            n = stack.pop(0)
+            if self.role(n) == "article":
+                article = n
+            else:
+                stack = [k for k in self.kids(n) if self.highlighted(k)] + stack
+        if article is not None:
+            bubble, row = self.message_parts(article)
+            if bubble is None and row is not None:
+                self.marking = True
+                try:
+                    text = "".join(self.prose(row))
+                finally:
+                    self.marking = False
+                if MARK in text:
+                    return "message", tidy(text)
+        words = tidy(self.highlighted_words(doc))
+        return ("words", words) if words else None
+
+    def highlighted_words(self, n):
+        part, kids = self.highlighted(n), list(self.kids(n))
+        if not part:
+            return ""
+        if kids:
+            text = "".join(self.highlighted_words(k) for k in kids)
+        else:
+            text = self.safe(lambda: self.a.Text.get_text(n, *part), "")
+        return f"\n{text}\n" if self.role(n) in BLOCKS else text
+
+    def in_front(self, app_name):
+        """(whether the active window is Claude's, the active window). (None, None) if that isn't known."""
+        for app in self.kids(self.a.get_desktop(0)):
+            for window in self.kids(app):
+                states = self.safe(window.get_state_set)
+                if states and states.contains(self.a.StateType.ACTIVE):
+                    name = self.name(app).lower()
+                    return app_name.lower() in name and "aloud" not in name, window
+        return None, None
+
+
+MARK = "\ue000"         # a character no one uses, for the place where the highlight begins
+
+
+def from_sentence(text):
+    """The part of a marked text from the start of the sentence with the mark in it."""
+    at = text.index(MARK)
+    text = text.replace(MARK, "")
+    while at < len(text) and text[at].isspace():        # a highlight often begins with the space before a word
+        at += 1
+    starts = [0] + [re.compile(r"\s*").match(text, end).end() for end, _ in sentences(text)]
+    return text[max(start for start in starts if start <= at):].strip()
+
+
+def chosen_text():
+    """What to read from here on: (text, how it was found)."""
+    cfg = config()
+    tree = Tree(load_atspi())
+    ours, window = tree.in_front(cfg["app_name"])
+    pages = list(tree.documents(cfg["app_name"]))
+    for doc in pages if ours is not False else []:
+        found = tree.highlight(doc)
+        if found:
+            kind, text = found
+            return (from_sentence(text), "from the highlight") if kind == "message" else (text, "the highlighted words")
+    if ours is False:
+        words = tidy(other_words(tree, window))
+        if words:
+            return words, "the highlighted words"
+    for doc in pages:               # nothing is highlighted: the last message again
+        path = tree.path(doc)
+        if path.startswith("epitaxy/project"):
+            feeds = tree.feeds(doc)
+            sides = [feed for side, feed in feeds if side == cfg["read_beside"]] or [feed for _, feed in feeds]
+            text = next((t for feed in sides for mine, t in reversed(feed) if not mine and t and not is_checklist(t)), "")
+        else:
+            text = path and tree.scan_page(doc)[0]
+        if text:
+            return text, "the last message"
+    return "", "nothing to read"
+
+
+def other_words(tree, window):
+    """Words highlighted in another program."""
+    stack, seen = [window], 0
+    while stack and seen < 3000:
+        n = stack.pop()
+        seen += 1
+        part = tree.highlighted(n)
+        if part and part[1] > part[0]:
+            words = tree.highlighted_words(n)
+            if words.strip():
+                return words
+        stack.extend(tree.kids(n))
+    if shutil.which("wl-paste"):
+        try:
+            return subprocess.run(["wl-paste", "--primary", "--no-newline", "--type", "text"], capture_output=True, text=True,
+                                  timeout=2).stdout
+        except (subprocess.TimeoutExpired, UnicodeDecodeError):
+            pass
+    return ""
+
+
+def read_from_here():
+    text, how = chosen_text()
+    if text:
+        say(text, "read from here", force=True)
+    else:
+        note("read from here", 0, how)
+
+
+def tidy(text):
+    text = re.sub(r"[ \t]+", " ", text)
+    return "\n".join(l.strip(" ,") for l in text.splitlines() if l.strip(" ,"))
+
+
+class ReplyWatcher:
+    """Decides when a reply has just finished.
+
+    Speaks only a reply it saw being written, so opening an old conversation
+    stays silent.
+    """
+    def __init__(self, settle):
+        self.settle = settle
+        self.live = False
+        self.before = self.text = None
+        self.since = 0.0
+        self.seen = False
+
+    def update(self, text, busy, now):
+        """Returns the text to speak, or None."""
+        if busy and not self.live:
+            # On a page opened mid-reply, what is already there is not new.
+            self.live, self.before = True, self.text if self.seen else text
+        self.seen = True
+        if text != self.text:
+            self.text, self.since = text, now
+        if self.live and not busy and now - self.since >= self.settle:
+            self.live = False
+            if text and text != self.before:
+                return text
+        return None
+
+
+def is_checklist(text):
+    return len(re.findall(r"(?m)^\W*[✓✱○]", text)) >= 2
+
+
+def same_words(text):
+    return re.sub(r"\W+", "", text).lower()
+
+
+class FeedWatcher:
+    """Finds messages newly added to the end of a project chat or thread.
+
+    They are posted while Claude works, so there is no Stop button to wait for.
+    What is there when a list is first seen, and older messages that appear
+    when scrolling up, stay silent.
+    """
+    def __init__(self, settle):
+        self.settle = settle
+        self.seen = set()       # (side, message)
+        self.last = {}          # side -> its messages at the previous look
+        self.waiting = {}       # (side, new message) -> when it appeared
+        self.sent = []          # what the user wrote lately. Kept in memory only
+        self.spoken = []        # what was handed over lately
+
+    def users_words(self, text):
+        """True for a copy of something the user wrote."""
+        words = same_words(text)
+        return any(w == words or len(w) >= 12 and w in words and len(w) > 0.8 * len(words) for w in self.sent)
+
+    def update(self, feeds, now, read="both"):
+        """Returns ([(side, text to speak), ...], whether the user sent a message)."""
+        feeds = [(side, [m for m in feed if m[1]]) for side, feed in feeds]
+        feeds = [(side, feed) for side, feed in feeds if feed]
+        if not feeds:
+            return [], False            # something covers the page
+        shown = {side for side, _ in feeds}
+        wanted = {read} if read in shown else shown         # a thread open by itself is read
+        for _, feed in feeds:
+            for mine, text in feed:
+                words = same_words(text)
+                if mine and words and words not in self.sent:
+                    self.sent = self.sent[-99:] + [words]
+        speak, asked, current, waiting = [], False, {}, {}
+        for side, feed in feeds:
+            current[side] = feed
+            old = self.last.get(side)
+            known = [i for i, m in enumerate(feed) if (side, m) in self.seen]
+            if not known or not old:
+                self.seen.update((side, m) for m in feed)       # a chat or thread just opened
+                continue
+            self.seen.update((side, m) for m in feed[:known[-1]])
+            for i in range(known[-1] + 1, len(feed)):
+                m = feed[i]
+                # A message edited in place took the spot of one already handled.
+                j = old.index(feed[i - 1]) + 1 if feed[i - 1] in old else len(old)
+                edited = j < len(old) and (side, old[j]) in self.seen and old[j] not in feed
+                if edited and now - self.waiting.get((side, m), now) < self.settle:
+                    # Or the page changed while it was being read, and one was skipped. Look again to tell.
+                    waiting[side, m] = self.waiting.get((side, m), now)
+                    current[side] = old
+                    break
+                if m[0] or edited or side not in wanted or is_checklist(m[1]) or self.users_words(m[1]):
+                    self.seen.add((side, m))
+                    asked = asked or (m[0] and not edited)
+                    continue
+                since = self.waiting.get((side, m), now)
+                if now - since < self.settle:
+                    waiting[side, m] = since
+                    continue
+                self.seen.add((side, m))
+                words = same_words(m[1])
+                if words not in self.spoken:            # it may show on both sides
+                    self.spoken = self.spoken[-49:] + [words]
+                    speak.append((side, m[1]))
+        self.last, self.waiting = current, waiting
+        return speak, asked
+
+
+def watch():
+    cfg = config()
+    tree = Tree(load_atspi())
+    enable_accessibility()
+    states, asked, before, voice = {}, {}, set(), None
+    looks = {}              # page -> (what the last glance saw, when that changed, when the page was last read)
+    readers = {}            # kept when a page is left, so returning to it mid-reply goes on where it was
+    if not speaking():
+        claim_key(False)
+    print("Watching the Chat tab and Code pages.", flush=True)
+    while True:
+        active, visible, begun = False, set(), False
+        try:
+            if (RUN / "key").exists() and not speaking():
+                claim_key(False)        # a voice ended without giving the key back
+            cfg = config()
+            if cfg["enabled"] and chosen_voice(cfg) != voice:
+                if voice or VOICES[chosen_voice(cfg)]["engine"] == "kokoro":    # a big one waits for a reply
+                    warm_up()
+                voice = chosen_voice(cfg)
+            for doc in tree.documents(cfg["app_name"]):
+                path = tree.path(doc)
+                # Sessions on this computer are spoken by the hook.
+                if not path or path.startswith("epitaxy/local_") and not cfg["progress"]:
+                    continue
+                visible.add(path)
+                now, w = time.monotonic(), states.get(path)
+                glance, changed, read = looks.get(path, (None, now, 0))
+                if w and not (w.waiting if path.startswith("epitaxy/project") else w.live):
+                    # Nothing is going on. Read the page only if a message was added, and now and then to be sure.
+                    seen = tree.glance(tree.where_new(doc, path))
+                    if seen != glance:
+                        glance, changed = seen, now
+                    elif seen and now - changed > 4 and now - read < (5 if path.startswith("epitaxy/project") else 3):
+                        continue
+                looks[path] = glance, changed, now
+                if path.startswith("epitaxy/project"):
+                    # Messages appear there whole, so a second look is enough.
+                    w = states.setdefault(path, FeedWatcher(min(cfg["settle_seconds"], 0.1)))
+                    idle = not w.waiting
+                    new, sent = w.update(tree.feeds(doc), time.monotonic(), cfg["read_beside"])
+                    begun = begun or sent or bool(idle and w.waiting)
+                    if sent:
+                        stop()
+                    for side, text in new:
+                        say(text, "project page", side=side)
+                    active = active or bool(w.waiting)
+                    continue
+                w = states.setdefault(path, ReplyWatcher(cfg["settle_seconds"]))
+                code = path.startswith("epitaxy")
+                source = "code page" if code else "chat page"
+                every = code and cfg["progress"]
+                early = every or not code       # only a page can't tell which message is Code's last
+                text, busy, question = tree.scan_page(doc, every)
+                # Only a message the user has just sent stops the speech.
+                if question and question != asked.get(path) and (path in asked or "new" in before):
+                    stop()
+                    begun = True
+                asked[path] = question or asked.get(path)
+                if text is None and question is None and not busy and not path.startswith("epitaxy"):
+                    active = active or w.live
+                    continue            # an empty chat, or a pop-up is covering it
+                idle = not w.live
+                spoken = w.update(text, busy, time.monotonic())
+                begun = begun or bool(idle and w.live)
+                active = active or w.live
+                if not early:
+                    if spoken and not path.startswith("epitaxy/local_"):
+                        say(spoken, source)
+                    continue
+                old = readers.get(path)
+                again = old and old[1].over and old[1].stops == stops() and not letters_of(text or "").startswith(old[1].said)
+                if idle and w.live and (not old or old[0] != question or not text or again):
+                    readers.pop(path, None)
+                    readers[path] = old = (question, EarlyReader(source, f"{path} {time.time()}"))
+                    if len(readers) > 20:
+                        readers.pop(next(iter(readers)))
+                if spoken and not old:
+                    say(spoken, source)         # progress messages were turned on halfway
+                elif old and (spoken or w.live and text and text != w.before):
+                    old[1].update(spoken or text, time.monotonic(), finished=bool(spoken))
+                    if spoken and every:        # Claude may go on after a tool
+                        old[1].over = stops() != old[1].stops
+                if every and w.live and text:
+                    (RUN / "page").write_text(" ".join(word_marks(text[-3000:])))
+            if begun and cfg["enabled"]:
+                warm_up()
+            # Forget pages left behind, so returning to one stays silent.
+            for old in set(states) - visible:
+                states.pop(old), asked.pop(old, None), looks.pop(old, None)
+            before = visible or before
+        except Exception as e:
+            print(f"watch: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            time.sleep(3)
+        time.sleep(0.15 if active else 0.3 if visible else 0.6)
+
+
+def probe():
+    """Print the page's structure for debugging, without any message text."""
+    cfg = config()
+    tree = Tree(load_atspi())
+    enable_accessibility()
+    time.sleep(2)
+    apps = [tree.name(a) for a in tree.kids(tree.a.get_desktop(0))]
+    print("Apps on the accessibility bus:", ", ".join(repr(a) for a in apps) or "none")
+    for doc in tree.documents(cfg["app_name"]):
+        t0 = time.monotonic()
+        kind = tree.path(doc).split("/")[0]
+        text, busy, _ = tree.scan_page(doc)
+        print(f"Page {kind[:20]!r}: reply found={text is not None} length={len(text or '')} busy={busy} "
+              f"scan={time.monotonic() - t0:.2f}s")
+        lines, stack = [], [(doc, 0)]
+        while stack:
+            n, depth = stack.pop()
+            role, at = tree.role(n), tree.attrs(n)
+            size = tree.safe(lambda: tree.a.Text.get_character_count(n), 0)
+            # Only button names from this fixed list are shown: others may hold chat titles.
+            known = re.match(r"(?i)(stop|copy|retry|read aloud|send|edit|good response|bad response)\b",
+                             tree.name(n)) if "button" in role else None
+            lines.append(f"{' ' * depth}{role} <{at.get('tag', '')}> text={size} "
+                         f"{known.group(0) if known else ''} class={at.get('class', '')[:90]}")
+            stack.extend((k, depth + 1) for k in reversed(list(tree.kids(n))))
+        print("\n".join(lines[-250:]))
+
+
+# --------------------------------------------------------- settings window
+
+APP_ID = "local.ClaudeReadAloud"
+BESIDE = (("chat", "Read the Chat"), ("thread", "Read the Thread"), ("both", "Read Both"))
+ACCENT = "#7aa9ff"
+COLORS = {      # page, boxes, raised things, lines, quiet words, words, small accent words, delete, warning
+    "light": ("#e6e6e6", "#f8f8f8", "#f0f0f0", "#cacaca", "#566268", "#182024", "#1f57b5", "#b3261e", "#8a5300"),
+    "dark": ("#151515", "#1e1e1e", "#282828", "#3a3a3a", "#98a5ab", "#e9eeee", "#7aa9ff", "#ff8d85", "#f2b554"),
+}
+WIDTH = 640         # of the page in the settings window, for normal text size
+CSS = """
+@define-color page PAGE; @define-color box BOX; @define-color raised RAISED; @define-color line LINE;
+@define-color quiet QUIET; @define-color words WORDS; @define-color bad BAD; @define-color accent ACCENT;
+@define-color accentwords ACCENTWORDS;
+:root {
+  --window-bg-color: PAGE; --window-fg-color: WORDS; --view-bg-color: BOX; --view-fg-color: WORDS;
+  --headerbar-bg-color: PAGE; --headerbar-fg-color: WORDS; --headerbar-backdrop-color: PAGE; --headerbar-shade-color: transparent;
+  --card-bg-color: BOX; --card-fg-color: WORDS; --card-shade-color: LINE;
+  --dialog-bg-color: BOX; --dialog-fg-color: WORDS; --popover-bg-color: BOX; --popover-fg-color: WORDS;
+  --accent-bg-color: ACCENT; --accent-fg-color: ONACCENT; --accent-color: ACCENTWORDS;
+  --destructive-bg-color: BAD; --destructive-color: BAD; --warning-color: WARNING;
+}
+window { font-family: "Inter Variable", Inter, sans-serif; font-size: 12pt; }
+label.heading-1, preferencesgroup .heading, dialog .title-2 { font-family: Hack, monospace; font-weight: 700; letter-spacing: -0.03em; }
+label.heading-1 { font-size: 16.5pt; }
+preferencesgroup .heading { font-size: 13.5pt; }
+.page-title { border-bottom: 4px solid @accent; padding: 0 4px 12px 4px; }
+.dimmed, .dim-label, row .subtitle, preferencesgroup .description { color: @quiet; opacity: 1; }
+row .title { font-size: 12pt; font-weight: 500; }
+row .subtitle, preferencesgroup > box > box label.dimmed, preferencesgroup > box > box label.dim-label { font-size: 10.5pt; }
+list.boxed-list { background: @box; border: 1px solid @line; border-radius: 12px; box-shadow: none; }
+list.boxed-list > row { border-bottom: 1px solid @line; }
+list.boxed-list > row:last-child, list.boxed-list > row.expander { border-bottom: none; }
+row > box.header { padding: 4px 8px; min-height: 48px; }
+row.expander, row.expander list.nested, row.expander list.nested > row { background: transparent; }
+row.expander list.nested > row { border-top: 1px solid @line; border-bottom: none; }
+row.expander list.nested > row > box.header { padding-left: 20px; }
+popover.voices > contents { padding: 6px; border: 1px solid @line; border-radius: 12px; }
+popover.voices list { background: transparent; }
+popover.voices row { border-radius: 8px; padding: 7px 10px; }
+popover.voices row:hover { background: alpha(@words, 0.07); }
+popover.voices row.picked { background: alpha(@accent, 0.18); }
+button.plain, button.main, menubutton.plain > button, dialog button {
+  min-height: 42px; padding: 0 15px; border-radius: 7px; border: 1px solid transparent; font-size: 11.25pt; font-weight: 500;
+  color: @words; background: alpha(@words, 0.07); box-shadow: none; }
+button.plain:hover, menubutton.plain > button:hover, dialog button:hover { background: alpha(@words, 0.14); }
+button.plain.del { color: @bad; }
+button.main, dialog button.suggested-action, dialog button.suggested-action:disabled {
+  color: mix(@words, @accentwords, 0.7); background: alpha(@accent, 0.18); border-color: alpha(@accent, 0.55); font-weight: 600; }
+button.main:hover, dialog button.suggested-action:hover { background: alpha(@accent, 0.22); }
+dialog button.destructive-action { color: mix(@words, @bad, 0.7); background: alpha(@bad, 0.18); border-color: alpha(@bad, 0.55); font-weight: 600; }
+dialog button.destructive-action:hover { background: alpha(@bad, 0.22); }
+button:focus-visible, switch:focus-visible, scale:focus-visible > trough, row:focus-visible, check:focus-visible {
+  outline: 2px solid @accentwords; outline-offset: 1px; }
+row:focus-visible { outline-offset: -2px; }
+switch { min-width: 42px; min-height: 27px; padding: 0 2px; border-radius: 99px; background: alpha(@words, 0.2); }
+switch:hover { background: alpha(@words, 0.26); }
+switch:checked, switch:checked:hover { background: @accent; }
+switch > slider { min-width: 21px; min-height: 21px; margin: 3px 0; border-radius: 99px; background: #ffffff; box-shadow: 0 1px 3px alpha(black, 0.3); }
+switch > image { color: transparent; }
+scale > trough { background: alpha(@words, 0.2); }
+scale > trough > highlight { background: @accent; }
+scale > trough > slider { background: #ffffff; box-shadow: 0 1px 3px alpha(black, 0.4); }
+label.tag { font-size: 9.75pt; font-weight: 600; padding: 2px 9px; border-radius: 99px; color: @words; }
+toast { color: @page; background: @words; }
+toast button { color: @page; }
+"""
+
+
+def window_css(dark):
+    """The window's style sheet, in light or dark."""
+    names = ("PAGE", "BOX", "RAISED", "LINE", "QUIET", "WORDS", "ACCENTWORDS", "BAD", "WARNING")
+    colors = dict(zip(names, COLORS["dark" if dark else "light"]), ACCENT=ACCENT, ONACCENT="#0f1a30")
+    tags = "".join(f"label.tag.{k} {{ background: alpha({e['tag']}, {0.28 if dark else 0.45}); }}\n" for k, e in ENGINES.items())
+    return re.sub(r"\b(%s)\b" % "|".join(colors), lambda m: colors[m[1]], CSS) + tags
+
+
+def fonts_folder():
+    """The window's fonts: beside this script, or where installing put them."""
+    beside = Path(__file__).resolve().parent / "fonts"
+    return beside if beside.is_dir() else DATA / "fonts"
+
+
+def load_fonts():
+    """Make Hack and Inter available to this program only."""
+    import ctypes
+    try:
+        fc = ctypes.CDLL("libfontconfig.so.1")
+        for font in fonts_folder().glob("*.ttf"):
+            fc.FcConfigAppFontAddFile(None, str(font).encode())
+    except (OSError, AttributeError):
+        pass                # the desktop's own fonts do
+
+
+def service_state():
+    r = subprocess.run(["systemctl", "--user", "is-active", UNIT.name], capture_output=True, text=True)
+    return r.stdout.strip() or "unknown"
+
+
+def install_for_window(voice):
+    """Install a voice in its own process, reporting progress as lines of JSON."""
+    import threading
+    now, done = {"step": "Starting"}, threading.Event()
+
+    def cancel(*_):
+        # First stop the downloads this started, then tidy up.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        os.killpg(0, signal.SIGTERM)
+        raise VoiceProblem("Cancelled.")
+    signal.signal(signal.SIGTERM, cancel)
+
+    def tell(**line):
+        print(json.dumps(line), flush=True)
+
+    before = disk_use(ENGINE_DIR)
+
+    def watch_size():
+        while not done.wait(1):
+            size = still_needed(VOICES[voice]["engine"], "size") * 1e9
+            tell(step=now["step"], share=min(max(disk_use(ENGINE_DIR) - before, 0) / size, 0.99))
+    threading.Thread(target=watch_size, daemon=True).start()
+    try:
+        install_voice(voice, lambda step, share: now.update(step=step))
+    except (VoiceProblem, OSError) as e:
+        done.set()
+        tell(problem=str(e))
+        return 1
+    done.set()
+    return 0
+
+
+def settings_window(on_ready=None):
+    import threading
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+    except (ImportError, ValueError):
+        sys.exit("The settings window needs: sudo pacman -S --needed python-gobject gtk4 libadwaita")
+
+    load_fonts()
+
+    def in_background(work, then):
+        """Run work off the window's thread, then hand its result back."""
+        def run():
+            result = work()
+            GLib.idle_add(lambda: then(result) and False)
+        threading.Thread(target=run, daemon=True).start()
+
+    class Window(Adw.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="Claude Aloud", default_width=680)
+            self.filling = False        # True while showing saved values, so they aren't saved again
+            self.jobs = {}              # voice being installed -> its progress
+            self.failed = {}            # voice -> why its last install failed
+            self.unsupported = {}       # voice -> why it can't run here
+            self.speed_timer = 0
+            self.toasts = Adw.ToastOverlay()
+            view = Adw.ToolbarView(content=self.toasts)
+            view.add_top_bar(Adw.HeaderBar(show_title=False))
+            self.set_content(view)
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20, margin_top=6, margin_bottom=24, margin_start=20,
+                           margin_end=20)
+            self.toasts.set_child(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, child=Adw.Clamp(
+                maximum_size=WIDTH, tightening_threshold=WIDTH, unit=Adw.LengthUnit.SP, child=page)))
+            self.page, look = page, Gtk.Settings.get_default()
+            look.connect("notify::gtk-xft-dpi", self.keep_width)
+            self.keep_width(look)
+            title = Gtk.Label(label="Claude Aloud", xalign=0, accessible_role=Gtk.AccessibleRole.HEADING)
+            title.add_css_class("heading-1")
+            bar = Gtk.Box()
+            bar.add_css_class("page-title")
+            bar.append(title)
+            page.append(bar)
+
+            top = Adw.PreferencesGroup()
+            page.append(top)
+            self.switches = {"enabled": self.switch(top, "enabled", "Read Replies Aloud")}
+            self.service = Adw.ActionRow(title="Background Service", visible=False)     # only when something is wrong
+            self.start = self.button("Start", self.start_service)
+            self.service.add_suffix(self.start)
+            top.add(self.service)
+
+            self.sound = Adw.PreferencesGroup()
+            page.append(self.sound)
+            self.voice = Adw.ActionRow(title="Voice", subtitle_lines=4)
+            self.picker = Gtk.MenuButton(valign=Gtk.Align.CENTER, popover=self.voice_list())
+            self.picker.add_css_class("plain")
+            self.previewer = self.button("Preview", lambda *_: self.preview(chosen_voice()))
+            for w in (self.picker, self.previewer, self.button("Stop", lambda *_: stop())):
+                self.voice.add_suffix(w)
+            self.sound.add(self.voice)
+            row = Adw.ActionRow(title="Speed")
+            self.speed = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, SLOWEST, FASTEST, 0.1)
+            self.speed.set_size_request(260, -1)
+            self.speed.set_draw_value(True)
+            self.speed.set_value_pos(Gtk.PositionType.RIGHT)
+            self.speed.set_format_value_func(lambda _, v: f"{v:.1f}×")
+            self.speed.connect("value-changed", self.speed_moved)
+            for c in list(self.speed.observe_controllers()):        # scrolling the page must not change it
+                if isinstance(c, Gtk.EventControllerScroll):
+                    self.speed.remove_controller(c)
+            row.add_suffix(self.speed)
+            self.sound.add(row)
+
+            self.recording = 0              # the timer that gives up on recording
+            self.shortcut_rows = {}
+            for what, title in (("stop", "Stop Shortcut"), ("read", "Read From Here")):
+                row = Adw.ActionRow(title=title, subtitle_lines=4)
+                buttons = {"Reset": self.button("Reset", lambda _, w=what: self.change_key(SHORTCUTS[w]["keys"][0], w)),
+                           "Off": self.button("Turn Off", lambda _, w=what: self.change_key(0, w)),
+                           "Change": self.button("Change", lambda _, w=what: self.record(w))}
+                for b in buttons.values():
+                    b.update_property([Gtk.AccessibleProperty.LABEL], [f"{b.get_label()}: {title}"])
+                    row.add_suffix(b)
+                self.shortcut_rows[what] = row, buttons
+                self.sound.add(row)
+
+            box = Adw.PreferencesGroup()
+            page.append(box)
+            self.words = Adw.ExpanderRow(title="Pronunciations")
+            self.words.add_suffix(self.button("Add", lambda *_: self.edit_word(None)))
+            box.add(self.words)
+            self.word_rows = None
+            self.more = Adw.ExpanderRow(title="More Settings")
+            box = Adw.PreferencesGroup()        # its own box, with the same gap as between the others
+            box.add(self.more)
+            page.append(box)
+            for key, title, sub in (("read_chat", "Read Chat", ""), ("read_code", "Read Code", ""), ("read_project", "Read Projects", ""),
+                                    ("progress", "Read Progress Messages", "What Claude says between steps in Code")):
+                self.switches[key] = self.switch(self.more, key, title, sub)
+            self.beside = Adw.ComboRow(title="When a Thread Is Open", model=Gtk.StringList.new([name for _, name in BESIDE]))
+            self.beside.connect("notify::selected", self.beside_picked)
+            self.more.add_row(self.beside)
+            self.look = Adw.ComboRow(title="Light or Dark", model=Gtk.StringList.new(["Light", "Dark"]))
+            self.look.connect("notify::selected", self.look_picked)
+            self.more.add_row(self.look)
+
+            listen = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+            listen.connect("key-pressed", self.key_pressed)
+            self.add_controller(listen)
+            self.connect("notify::is-active", lambda *_: self.recording and not self.is_active() and self.stop_recording())
+            self.show_key()
+
+            self.connect("close-request", self.closing)
+            self.show_settings()
+            in_background(lambda: {v: unsupported(v) for v in VOICES}, lambda found: self.unsupported.update(
+                {v: why for v, why in found.items() if why}))
+            self.poll()
+            self.connect("notify::is-active", lambda *_: self.is_active() and self.poll())
+            GLib.timeout_add_seconds(3, lambda: self.is_active() and self.poll() or True)       # rests while another window is used
+
+        # Small builders
+        def button(self, label, action, kind="plain"):
+            b = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
+            for c in kind.split():
+                b.add_css_class(c)
+            b.connect("clicked", action)
+            return b
+
+        def switch(self, group, key, title, subtitle=""):
+            row = Adw.SwitchRow(title=title, subtitle=subtitle)
+            row.connect("notify::active", self.switched, key)
+            (group.add_row if isinstance(group, Adw.ExpanderRow) else group.add)(row)
+            return row
+
+        def tell(self, text):
+            self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=5))
+
+        def save(self, **changes):
+            try:
+                save_config(**changes)
+                return True
+            except (OSError, ValueError) as e:
+                self.tell(f"Couldn't save: {e}")
+                return False
+
+        # Saved settings
+        def show_settings(self):
+            cfg = config()
+            self.filling = True
+            for key, row in self.switches.items():
+                if row.get_active() != bool(cfg[key]):
+                    row.set_active(bool(cfg[key]))
+            if not self.speed_timer and abs(self.speed.get_value() - cfg["speed"]) > 0.001:
+                self.speed.set_value(cfg["speed"])
+            restyle(cfg)
+            self.look.set_selected(int(Adw.StyleManager.get_default().get_dark()))
+            if self.word_rows is None or self.shown_words != cfg["say_as"]:
+                self.show_words(cfg["say_as"])
+            self.beside.set_selected([k for k, _ in BESIDE].index(cfg["read_beside"]) if cfg["read_beside"] in dict(BESIDE) else 0)
+            self.filling = False
+            self.show_voice(chosen_voice(cfg))
+
+        def show_voice(self, voice):
+            """The chosen voice, and what is wrong with it, if anything."""
+            v, ready = VOICES[voice], voice_installed(voice)
+            text = v["about"] if ready else f"{v['name']} isn't installed" if installed_voices() else "None installed yet"
+            try:
+                s = json.loads((RUN / "standin").read_text())
+                if ready and s["for"] == voice:
+                    text = f"{VOICES[s['used']]['name']} read the last reply instead: {s['why']}"
+            except (OSError, ValueError, KeyError):
+                pass
+            self.voice.set_subtitle(GLib.markup_escape_text(text))
+            self.previewer.set_sensitive(ready)
+            if getattr(self, "shown_voice", None) == (voice, ready):
+                return
+            self.shown_voice = voice, ready
+            face = Gtk.Box(spacing=8)
+            face.append(Gtk.Label(label=v["name"] if ready else "Choose"))
+            if ready:
+                face.append(self.tag(voice))
+            face.append(Gtk.Image(icon_name="pan-down-symbolic"))
+            self.picker.set_child(face)
+            self.picker.update_property([Gtk.AccessibleProperty.LABEL], [
+                f"Voice: {v['name']}, {ENGINES[v['engine']]['name']} engine" if ready else "Choose a voice"])
+
+        def switched(self, row, _, key):
+            if self.filling:
+                return
+            if self.save(**{key: row.get_active()}) and key == "enabled" and not row.get_active():
+                stop()
+
+        def beside_picked(self, *_):
+            if not self.filling:
+                self.save(read_beside=BESIDE[self.beside.get_selected()][0])
+
+        def look_picked(self, *_):
+            if not self.filling and self.save(look=("light", "dark")[self.look.get_selected()]):
+                self.show_settings()
+
+        # Pronunciations
+        def show_words(self, entries):
+            for row in self.word_rows or ():
+                self.words.remove(row)
+            self.shown_words, self.word_rows = json.loads(json.dumps(entries)), []
+            for i, e in enumerate(entries):
+                row = Adw.ActionRow(title=e["written"], use_markup=False, subtitle_lines=3,
+                                    subtitle=f"Said as {e['said']}" + (", with these capitals only" if e.get("capitals") else ""))
+                for label, action, kind in (("Hear It", lambda _, e=e: self.hear(e["said"]), "plain"),
+                                            ("Edit", lambda _, i=i: self.edit_word(i), "plain"),
+                                            ("Remove", lambda _, i=i: self.drop_word(i), "plain del")):
+                    b = self.button(label, action, kind)
+                    b.update_property([Gtk.AccessibleProperty.LABEL], [f"{label}: {e['written']}"])
+                    row.add_suffix(b)
+                self.words.add_row(row)
+                self.word_rows.append(row)
+            self.words.set_subtitle(f"{len(entries)} word{'s' * (len(entries) != 1)}" if entries else "None yet")
+            self.words.set_enable_expansion(bool(entries))
+
+        def hear(self, said):
+            if said.strip():
+                self.save_pending_speed()
+                say(said, "preview", force=True)
+
+        def drop_word(self, i):
+            entries = config()["say_as"]
+            gone = entries.pop(i)
+            if self.save(say_as=entries):
+                self.show_settings()
+                toast = Adw.Toast(title=GLib.markup_escape_text(f"Removed {gone['written']}"), button_label="Undo", timeout=6)
+                toast.connect("button-clicked", lambda *_: self.save(say_as=config()["say_as"] + [gone]) and self.show_settings())
+                self.toasts.add_toast(toast)
+
+        def edit_word(self, i):
+            old = config()["say_as"][i] if i is not None else {}
+            written = Adw.EntryRow(title="Written as", text=old.get("written", ""))
+            said = Adw.EntryRow(title="Say it as", text=old.get("said", ""))
+            capitals = Adw.SwitchRow(title="Match Capitals", subtitle="Only when it's written with the same capital letters",
+                                     active=bool(old.get("capitals")))
+            fields = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+            fields.add_css_class("boxed-list")
+            for row in (written, said, capitals):
+                fields.append(row)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            box.append(fields)
+            hear = self.button("Hear It", lambda *_: self.hear(said.get_text()))
+            box.append(hear)
+            ask = Adw.AlertDialog(heading="Edit Pronunciation" if old else "Add a Pronunciation", extra_child=box,
+                                  body="Spell it the way it sounds, such as why fye for Wi-Fi.")
+            ask.add_response("cancel", "Cancel")
+            ask.add_response("save", "Save")
+            ask.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+            ask.set_default_response("save")
+            ask.set_close_response("cancel")
+
+            def typed(*_):
+                full = bool(re.search(r"\w", written.get_text()) and re.search(r"\w", said.get_text()))
+                ask.set_response_enabled("save", full)
+                hear.set_sensitive(bool(re.search(r"\w", said.get_text())))
+
+            def answered(_, answer):
+                if answer != "save":
+                    return
+                new = {"written": written.get_text().strip(), "said": said.get_text().strip(), "capitals": capitals.get_active()}
+                same = (lambda e: e["written"] == new["written"]) if new["capitals"] else (
+                    lambda e: e["written"].lower() == new["written"].lower() and not e.get("capitals"))
+                entries = config()["say_as"]
+                at = i if i is not None else len(entries)
+                entries[at:at + 1] = [new]
+                entries = [e for k, e in enumerate(entries) if k == at or not same(e)]      # one entry for each word
+                if self.save(say_as=entries):
+                    self.show_settings()
+                    self.words.set_expanded(True)
+            for row in (written, said):
+                row.connect("changed", typed)
+            typed()
+            ask.connect("response", answered)
+            ask.present(self)
+            self.editing = (ask, written, said, capitals)       # for the tests
+            return ask
+
+        def save_pending_speed(self):
+            if self.speed_timer:            # use the speed on screen
+                GLib.source_remove(self.speed_timer)
+                self.save_speed()
+
+        def speed_moved(self, _):
+            if self.filling:
+                return
+            if self.speed_timer:
+                GLib.source_remove(self.speed_timer)
+            self.speed_timer = GLib.timeout_add(300, self.save_speed)
+
+        def save_speed(self):
+            self.speed_timer = 0
+            self.save(speed=round(self.speed.get_value(), 1))
+            return False
+
+        # Stop shortcut
+        def keep_width(self, look, *_):
+            """The page keeps one width, in step with the size of the desktop's text, so nothing in it ever moves."""
+            width = min(int(Adw.LengthUnit.to_px(Adw.LengthUnit.SP, WIDTH, look)), 1200)    # fits a small screen
+            self.page.set_size_request(width, -1)
+            self.set_size_request(-1, 420)
+
+        def show_key(self):
+            if self.recording:
+                return
+            for what, (row, buttons) in self.shortcut_rows.items():
+                try:
+                    now = current_shortcut(what)
+                except Exception:
+                    row.set_subtitle("Set this in your desktop's keyboard settings, with this command:\n" +
+                                     GLib.markup_escape_text(f"{BIN} {SHORTCUTS[what]['command']}"))
+                    for b in buttons.values():
+                        b.set_visible(False)
+                    continue
+                text = GLib.markup_escape_text(key_name(now)) if now else "Off"
+                if what == "stop" and bare(now):
+                    text += ", only while a voice is reading"
+                if what == "read" and now:
+                    text += ", reads from the words you highlight"
+                row.set_subtitle(text)
+                buttons["Change"].set_label("Change" if now else "Set")
+                buttons["Reset"].set_visible(now != SHORTCUTS[what]["keys"][0])
+                buttons["Off"].set_visible(bool(now))
+
+        def record(self, what="stop"):
+            if self.recording:
+                return self.stop_recording()
+            self.recording = GLib.timeout_add_seconds(15, lambda: self.stop_recording() and False)
+            self.recording_for = what
+            row, buttons = self.shortcut_rows[what]
+            row.set_subtitle("Press the new key now, or Escape to cancel.\n"
+                             "If nothing happens, your desktop already uses it.")
+            buttons["Change"].set_label("Cancel")
+            buttons["Reset"].set_visible(False)
+            buttons["Off"].set_visible(False)
+            # Ask to receive combinations the desktop would normally act on.
+            self.get_surface().inhibit_system_shortcuts(None)
+
+        def stop_recording(self):
+            if self.recording:
+                GLib.source_remove(self.recording)
+                self.recording = 0
+                self.get_surface().restore_system_shortcuts()
+                self.show_key()
+
+        def key_pressed(self, _, keyval, keycode, state):
+            if not self.recording:
+                return False
+            # The key as printed on it, whatever Shift makes of it.
+            ok, plain, *_ = self.get_display().translate_key(keycode, Gdk.ModifierType(0), 0)
+            name = Gdk.keyval_name(plain if ok else keyval) or ""
+            if name == "Escape":
+                self.stop_recording()
+                return True
+            if name.startswith(("Shift", "Control", "Alt", "Super", "Meta", "Hyper", "ISO_", "Caps", "Num_Lock")):
+                return True         # wait for the rest of the combination
+            name = {"Page_Up": "Page Up", "Page_Down": "Page Down", "BackSpace": "Backspace", "KP_Enter": "Enter",
+                    "Scroll_Lock": "Scroll Lock", "AudioLowerVolume": "Volume Down", "AudioMute": "Mute", "AudioRaiseVolume": "Volume Up",
+                    "AudioPlay": "Play", "AudioStop": "Media Stop", "AudioPrev": "Previous Track", "AudioNext": "Next Track",
+                    "AudioPause": "Media Pause"}.get(name, name)
+            letter = Gdk.keyval_to_unicode(Gdk.keyval_to_upper(plain if ok else keyval))
+            key = 0x01000000 | SPECIAL_KEYS[name] if name in SPECIAL_KEYS else letter
+            if state & Gdk.ModifierType.SHIFT_MASK and not key & 0x01000000 and not chr(key).isalpha() and key != 0x20:
+                key = Gdk.keyval_to_unicode(keyval)     # KDE knows Shift+1 as !
+                state &= ~Gdk.ModifierType.SHIFT_MASK
+            self.stop_recording()
+            if not 0x20 <= key:
+                self.tell("That key can't be used.")
+                return True
+            for mask, mod in ((Gdk.ModifierType.SHIFT_MASK, SHIFT), (Gdk.ModifierType.CONTROL_MASK, CTRL),
+                              (Gdk.ModifierType.ALT_MASK, ALT), (Gdk.ModifierType.SUPER_MASK, META)):
+                if state & mask:
+                    key |= mod
+            if self.recording_for == "read" and typed_key(key):
+                self.warn_key(key)
+            else:
+                self.change_key(key, self.recording_for)
+            return True
+
+        def warn_key(self, key):
+            """A typing key for reading would be gone everywhere: it can't be free while nothing is read."""
+            name = key_name(key)
+            ask = Adw.AlertDialog(heading=f"Use {name} by Itself?", body=(
+                f"{name} would then stop working everywhere else, so you couldn't type it any more. "
+                "A combination, or a key like F8 or Pause, doesn't have this problem."))
+            ask.add_response("cancel", "Cancel")
+            ask.add_response("use", "Use It Anyway")
+            ask.set_response_appearance("use", Adw.ResponseAppearance.DESTRUCTIVE)
+            ask.set_default_response("cancel")
+            ask.set_close_response("cancel")
+            ask.connect("response", lambda _, answer: answer == "use" and self.change_key(key, "read"))
+            ask.present(self)
+
+        def change_key(self, combo, what="stop"):
+            try:
+                set_shortcut(combo, what)
+                does = "stops the speech" if what == "stop" else "reads from the highlighted words"
+                self.tell(f"{key_name(combo)} now {does}." if combo else "That shortcut is off.")
+            except ValueError as e:
+                note = Adw.AlertDialog(heading="Shortcut Not Changed", body=str(e))
+                note.add_response("ok", "OK")
+                note.present(self)
+            except Exception as e:
+                self.tell(f"Couldn't reach KDE: {e}")
+            self.show_key()
+
+        # Service
+        def poll(self):
+            self.show_settings()
+            self.show_key()             # it may have been changed in System Settings
+            in_background(service_state, self.show_service)
+            return True
+
+        def show_service(self, state):
+            wrong = {"inactive": "Not running", "failed": "Stopped after an error", "activating": "", "active": ""}.get(state, "Not available")
+            self.service.set_subtitle(wrong)
+            self.service.set_visible(bool(wrong))
+            self.start.set_visible(state in ("inactive", "failed"))
+
+        def start_service(self, *_):
+            def work():
+                return subprocess.run(["systemctl", "--user", "start", UNIT.name], capture_output=True, text=True)
+
+            def then(r):
+                if r.returncode:
+                    self.tell("Couldn't start it: " + (r.stderr.strip() or "unknown error"))
+                self.poll()
+            in_background(work, then)
+
+        # Voices
+        def preview(self, voice):
+            self.save_pending_speed()
+            engine = VOICES[voice]["engine"]
+            if not (RUN / f"{engine}.sock").exists():
+                self.tell(f"Loading {VOICES[voice]['name']}. This takes a few seconds.")
+            p = say(f"Hello, I'm {VOICES[voice]['name']}. This is how Claude's replies will sound.", "preview",
+                    force=True, voice=voice)
+
+            def check():
+                if p.poll() is None:
+                    return True
+                if p.returncode > 0:
+                    self.tell("The preview couldn't be played.")
+                self.show_settings()
+                return False
+            if p:
+                GLib.timeout_add(300, check)
+
+        def tag(self, voice):
+            engine = VOICES[voice]["engine"]
+            tag = Gtk.Label(label=ENGINES[engine]["name"], valign=Gtk.Align.CENTER)
+            tag.add_css_class("tag")
+            tag.add_css_class(engine)
+            return tag
+
+        def voice_list(self):
+            """The list under the voice button. It is filled each time it opens."""
+            self.voices = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+            self.voices.connect("row-activated", lambda _, row: self.voice_picked(row.voice))
+            self.voices.update_property([Gtk.AccessibleProperty.LABEL], ["Voices"])
+            pop = Gtk.Popover(child=Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+                                                       propagate_natural_width=True, max_content_height=380, child=self.voices))
+            pop.add_css_class("voices")
+            pop.connect("show", lambda *_: self.show_voices())
+            return pop
+
+        def show_voices(self):
+            self.voices.remove_all()
+            chosen, have = chosen_voice(), installed_voices()
+            for key in sorted(VOICES, key=lambda v: v not in have):         # the installed ones first
+                v = VOICES[key]
+                shared = engine_ready(v["engine"])
+                if key in have:
+                    state = "Installed"
+                elif key in self.jobs:
+                    state = "Installing"
+                elif key in self.unsupported:
+                    state = self.unsupported[key]
+                else:
+                    state = "Small download" if shared else f"{still_needed(v['engine'], 'download'):.1f} GB download"
+                about = f"{v['about']}. {state}"
+                words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+                name = Gtk.Box(spacing=8)
+                name.append(Gtk.Label(label=v["name"]))
+                name.append(self.tag(key))
+                words.append(name)
+                small = Gtk.Label(label=about, xalign=0, wrap=True, max_width_chars=44)
+                small.add_css_class("dimmed")
+                small.add_css_class("caption")
+                words.append(small)
+                line = Gtk.Box(spacing=12)
+                line.append(words)
+                if key in have:
+                    b = self.button("Remove", lambda _, k=key: (self.picker.popdown(), self.ask_remove(k)), "plain del")
+                    b.update_property([Gtk.AccessibleProperty.LABEL], [f"Remove: {v['name']}"])
+                    line.append(b)
+                row = Gtk.ListBoxRow(child=line)
+                row.voice = key
+                row.update_property([Gtk.AccessibleProperty.LABEL], [
+                    f"{v['name']}, {ENGINES[v['engine']]['name']} engine, {about}" + (", in use" if key == chosen and key in have else "")])
+                self.voices.append(row)
+                if key == chosen and key in have:
+                    row.add_css_class("picked")
+                    GLib.idle_add(lambda row=row: row.grab_focus() and False)
+
+        def voice_picked(self, key):
+            self.picker.popdown()
+            if voice_installed(key):
+                if self.save(voice=key):
+                    self.show_settings()
+            elif key in self.jobs:
+                self.tell(f"{VOICES[key]['name']} is still installing.")
+            elif key in self.unsupported:
+                self.tell(f"{VOICES[key]['name']} can't run here. {self.unsupported[key]}")
+            else:
+                self.ask_install(key)
+
+        def ask_install(self, key):
+            v = VOICES[key]
+            shared = engine_ready(v["engine"])
+            body = "It uses an engine you already have, so it only adds a small file." if shared else \
+                f"This downloads its engine, {still_needed(v['engine'], 'download'):.1f} GB, and takes up " \
+                f"{still_needed(v['engine'], 'size'):.1f} GB. You can keep using the window meanwhile."
+            if v["engine"] in ON_CARD:
+                body += f" It uses about {ENGINES[v['engine']]['uses']} GB of graphics memory while it speaks, and gives it back " \
+                    "after 10 quiet minutes."
+            ask = Adw.AlertDialog(heading=f"Install {v['name']}?", body=body)
+            ask.add_response("cancel", "Cancel")
+            ask.add_response("install", "Install")
+            ask.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+            ask.set_default_response("install")
+            ask.set_close_response("cancel")
+            ask.connect("response", lambda _, answer: answer == "install" and self.install(key))
+            ask.present(self)
+            return ask
+
+        def ask_remove(self, key):
+            v, have = VOICES[key], installed_voices()
+            last = not [o for o in have if o != key and VOICES[o]["engine"] == v["engine"]]
+            size = disk_use(ENGINE_DIR / v["engine"], alone=True) / 1e9 if last else 0
+            ask = Adw.AlertDialog(heading=f"Remove {v['name']}?", body=(
+                f"This deletes the voice and its engine and frees {size:.1f} GB. You can install it again later."
+                if last else "This deletes only this voice. The others stay. You can install it again later."))
+            ask.add_response("cancel", "Cancel")
+            ask.add_response("remove", "Remove")
+            ask.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+            ask.set_default_response("cancel")
+            ask.set_close_response("cancel")
+            ask.connect("response", lambda _, answer: answer == "remove" and self.remove(key))
+            ask.present(self)
+            return ask
+
+        def remove(self, key):
+            before = chosen_voice()
+
+            def work():
+                try:
+                    return remove_voice(key), None
+                except (OSError, ValueError, VoiceProblem) as e:
+                    return None, e
+
+            def then(result):
+                now, error = result
+                name = VOICES[key]["name"]
+                if error:
+                    self.tell(f"{name} wasn't removed. {error}")
+                elif not now:
+                    self.tell("No voice is installed now, so replies stay silent.")
+                elif now != before:
+                    self.tell(f"{name} removed. Now using {VOICES[now]['name']}.")
+                else:
+                    self.tell(f"{name} removed.")
+                self.show_settings()
+            in_background(work, then)
+
+        def install(self, key):
+            name = VOICES[key]["name"]
+            if key in self.failed:
+                self.sound.remove(self.failed.pop(key))
+            row = Adw.ActionRow(title=f"Installing {name}", subtitle="Starting", subtitle_lines=4)
+            bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER)
+            bar.set_size_request(110, -1)
+            job = self.jobs[key] = {"row": row, "cancelled": False}
+            button = self.button("Cancel", lambda *_: self.cancel(job))
+            row.add_suffix(bar)
+            row.add_suffix(button)
+            self.sound.add(row)
+            job["process"] = p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_install", key],
+                                                  stdout=subprocess.PIPE, text=True, start_new_session=True)
+
+            def update(line):
+                bar.set_fraction(line["share"])
+                row.set_subtitle(f"{line['step']}, {line['share']:.0%}")
+
+            def work():
+                problem = None
+                for line in p.stdout:
+                    line = json.loads(line)
+                    problem = line.get("problem")
+                    if not problem:
+                        GLib.idle_add(lambda line=line: update(line) and False)
+                return p.wait(), problem
+
+            def then(result):
+                code, problem = result
+                had = [v for v in installed_voices() if v != key]
+                del self.jobs[key]
+                if code and not job["cancelled"]:       # keep the row, to say why
+                    self.failed[key] = row
+                    row.set_title(f"{name} Didn't Install")
+                    row.set_subtitle(GLib.markup_escape_text(problem or "It stopped unexpectedly."))
+                    row.remove(bar)
+                    row.remove(button)
+                    row.add_suffix(self.button("Try Again", lambda *_: self.install(key)))
+                    row.add_suffix(self.button("Close", lambda *_: self.sound.remove(self.failed.pop(key))))
+                    return
+                self.sound.remove(row)
+                if job["cancelled"]:
+                    self.tell("Install cancelled.")
+                elif not had and self.save(voice=key):
+                    self.tell(f"{name} is ready and in use.")
+                else:
+                    self.tell(f"{name} is ready. Pick it to use it.")
+                self.show_settings()
+            in_background(work, then)
+
+        def cancel(self, job):
+            job["cancelled"] = True
+            try:
+                os.killpg(job["process"].pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+        def closing(self, *_):
+            self.stop_recording()
+            for job in self.jobs.values():
+                self.cancel(job)
+            if self.speed_timer:
+                GLib.source_remove(self.speed_timer)
+                self.save_speed()
+            return False
+
+    css, styled = Gtk.CssProvider(), [None]
+
+    def restyle(cfg):
+        manager = Adw.StyleManager.get_default()
+        scheme = {"light": Adw.ColorScheme.FORCE_LIGHT, "dark": Adw.ColorScheme.FORCE_DARK}.get(cfg["look"], Adw.ColorScheme.DEFAULT)
+        if manager.get_color_scheme() != scheme:
+            manager.set_color_scheme(scheme)
+        text = window_css(manager.get_dark())
+        if text != styled[0]:
+            styled[0] = text
+            css.load_from_string(text)
+
+    def activate(app):
+        win = app.get_active_window()
+        if not win:
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                      Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            Adw.StyleManager.get_default().connect("notify::dark", lambda *_: restyle(config()))
+            win = Window(app)
+            if on_ready:
+                on_ready(app, win)
+        win.present()
+
+    app = Adw.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+    app.connect("activate", activate)
+    return app.run([])
+
+
+# --------------------------------------------- menu entry and stop shortcut
+
+APPS = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "applications"
+MENU = APPS / f"{APP_ID}.desktop"
+STOP_ENTRY = APPS / "claude-aloud-stop.desktop"
+READ_ENTRY = APPS / "claude-aloud-read.desktop"
+# Qt writes a combination as one number: the modifiers plus the key.
+SHIFT, CTRL, ALT, META = 0x02000000, 0x04000000, 0x08000000, 0x10000000
+MODIFIERS = ((META, "Meta"), (CTRL, "Ctrl"), (ALT, "Alt"), (SHIFT, "Shift"))
+SPECIAL_KEYS = {"Tab": 1, "Backspace": 3, "Return": 4, "Enter": 5, "Insert": 6, "Delete": 7, "Pause": 8, "Print": 9,
+                "Home": 0x10, "End": 0x11, "Left": 0x12, "Up": 0x13, "Right": 0x14, "Down": 0x15, "Page Up": 0x16,
+                "Page Down": 0x17, "Scroll Lock": 0x26, "Menu": 0x55, "Help": 0x58, "Volume Down": 0x70, "Mute": 0x71, "Volume Up": 0x72, "Play": 0x80,
+                "Media Stop": 0x81, "Previous Track": 0x82, "Next Track": 0x83, "Media Pause": 0x85,
+                **{f"F{n}": 0x2F + n for n in range(1, 25)}}
+# keys: what to try when installing. The first is the usual one.
+SHORTCUTS = {
+    "stop": {"entry": STOP_ENTRY, "title": "Stop Claude Aloud", "command": "stop", "about": "stop speaking",
+             "keys": [META | ALT | ord(c) for c in "XSQZ"]},
+    "read": {"entry": READ_ENTRY, "title": "Read From Here", "command": "read-from-here", "about": "read from the highlighted words",
+             "keys": [META | ALT | ord(c) for c in "HFGJ"]},
+}
+
+
+def action(what):
+    """How KDE knows one of our shortcuts."""
+    k = SHORTCUTS[what]
+    return [k["entry"].name, "_launch", k["title"], k["title"]]
+
+
+def key_name(combo):
+    key = combo & 0x01FFFFFF
+    if key & 0x01000000:
+        name = next((n for n, k in SPECIAL_KEYS.items() if k == key & 0xFFFF), "another key")
+    else:
+        name = "Space" if key == 0x20 else chr(key)
+    return "+".join([n for m, n in MODIFIERS if combo & m] + [name])
+
+
+def bare(combo):
+    """A key by itself or with Shift, which other programs need too."""
+    return bool(combo) and not combo & (META | CTRL | ALT)
+
+
+def typed_key(combo):
+    """A bare key used in typing. Function keys, Pause and such aren't."""
+    key = combo & 0x01FFFFFF
+    return bare(combo) and (not key & 0x01000000 or key & 0xFFFF in (1, 3, 4, 5, 7, *range(0x10, 0x18)))
+
+
+def claim_key(on):
+    """Take a bare stop key from other programs while a voice reads, and give it back after.
+
+    KDE keeps the choice either way. A combination with Meta, Ctrl or Alt is
+    in no one's way, so it stays on all the time.
+    """
+    mark = RUN / "key"          # still there after a crash, so the watcher can tidy up
+    try:
+        if on and bare(now := current_shortcut()):
+            RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
+            mark.touch()
+            # 2: in use now. Without 4, KDE only wakes up what it has, and saves nothing.
+            kde_shortcuts("setShortcutKeys", "(asa(ai)u)", action("stop"), [([now, 0, 0, 0],)], 2)
+        elif not on:
+            if bare(current_shortcut()):
+                kde_shortcuts("setInactive", "(as)", action("stop"))
+            mark.unlink(missing_ok=True)
+    except Exception:
+        pass                    # not KDE
+
+
+def desktop_entry(path, **keys):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[Desktop Entry]\nType=Application\n" + "".join(f"{k.replace('_', '-')}={v}\n" for k, v in keys.items()))
+
+
+def refresh_menu():
+    if shutil.which("kbuildsycoca6"):
+        subprocess.run(["kbuildsycoca6"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def kde_shortcuts(method, signature, *args):
+    from gi.repository import Gio, GLib
+    return Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
+        "org.kde.kglobalaccel", "/kglobalaccel", "org.kde.KGlobalAccel", method,
+        GLib.Variant(signature, args), None, Gio.DBusCallFlags.NO_AUTO_START, 3000, None).unpack()
+
+
+def current_shortcut(what="stop"):
+    """KDE's current combination for this, 0 for none. Raises where KDE isn't running."""
+    keys = kde_shortcuts("shortcutKeys", "(as)", action(what))[0]
+    return next((k[0] for k, in keys if k and k[0]), 0)
+
+
+def shortcut_owner(combo, what="stop"):
+    """What already uses a combination, or None."""
+    mine = action(what)[0]
+    for found in kde_shortcuts("globalShortcutsByKey", "((ai)(i))", ([combo, 0, 0, 0],), (0,))[0]:
+        name, title, component, program = found[:4]
+        if component != mine:
+            return f"{program or component}: {title or name}"
+    if not kde_shortcuts("globalShortcutAvailable", "((ai)s)", ([combo, 0, 0, 0],), mine)[0] \
+            and current_shortcut(what) != combo:
+        return "another program"
+    return None
+
+
+def set_shortcut(combo, what="stop"):
+    """Change a shortcut now; 0 turns it off. Never takes one that is in use."""
+    if combo:
+        owner = shortcut_owner(combo, what)
+        if owner:
+            raise ValueError(f"{key_name(combo)} is already used by {owner}.")
+    for _ in range(12):     # KDE ignores this until it has noticed a new menu entry
+        kde_shortcuts("doRegister", "(as)", action(what))
+        # 2: in use now, 4: replace what KDE remembered for this action
+        kde_shortcuts("setShortcutKeys", "(asa(ai)u)", action(what), [([combo, 0, 0, 0],)] if combo else [], 2 | 4)
+        if current_shortcut(what) == combo:
+            if what == "stop" and not speaking():
+                claim_key(False)
+            return
+        time.sleep(0.5)
+    raise ValueError("KDE didn't accept the change.")
+
+
+def add_shortcut(what, first_time):
+    """Give this a free shortcut, unless the user has already chosen. Returns its name or None."""
+    now = current_shortcut(what)
+    if now:
+        kde_shortcuts("doRegister", "(as)", action(what))       # its name may have changed
+    if now or not first_time:           # also keep it turned off
+        return key_name(now) if now else None
+    for combo in SHORTCUTS[what]["keys"]:
+        if not shortcut_owner(combo, what):
+            set_shortcut(combo, what)
+            return key_name(combo)
+    return None
+
+
+def add_menu_and_shortcut():
+    desktop_entry(MENU, Name="Claude Aloud", Comment="Choose the voice and what is read aloud",
+                  Exec=f'"{BIN}" settings', Icon="preferences-desktop-text-to-speech",
+                  Categories="Utility;Accessibility;", Keywords="Claude Read Aloud;speech;voice;tts;", StartupWMClass=APP_ID)
+    first = {what: not k["entry"].exists() for what, k in SHORTCUTS.items()}
+    for k in SHORTCUTS.values():
+        desktop_entry(k["entry"], Name=k["title"], Exec=f'"{BIN}" {k["command"]}',
+                      Icon="preferences-desktop-text-to-speech", NoDisplay="true", StartupNotify="false",
+                      X_KDE_GlobalAccel_CommandShortcut="true")
+    refresh_menu()
+    print("  Claude Aloud is in the application menu")
+    for what, k in SHORTCUTS.items():
+        try:
+            name = add_shortcut(what, first[what])
+            print(f"  Shortcut to {k['about']}: {name}" if name else
+                  f"  No shortcut to {k['about']}. Set one in the settings window")
+        except Exception:
+            print(f"  This desktop isn't KDE, so there's no shortcut to {k['about']}. To add one, open its keyboard\n"
+                  f"  settings and give a custom shortcut this command: {BIN} {k['command']}")
+
+
+def remove_menu_and_shortcut():
+    for what, k in SHORTCUTS.items():
+        if k["entry"].exists():
+            try:
+                current_shortcut(what)
+            except Exception:
+                pass                # not KDE, so there is none to remove
+            else:
+                try:
+                    kde_shortcuts("unregister", "(ss)", *action(what)[:2])
+                except Exception as e:
+                    print(f"  Couldn't remove the shortcut: {e}")
+        k["entry"].unlink(missing_ok=True)
+    MENU.unlink(missing_ok=True)
+    refresh_menu()
+
+
+# ------------------------------------------------------------------ install
+
+UNIT_TEXT = """[Unit]
+Description=Speak Claude Desktop chat replies
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart="{python}" "{bin}" watch
+ExecStopPost="{python}" "{bin}" _free_key
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
+"""
+
+
+VOICE_UNIT_TEXT = """[Unit]
+Description=Voice for Claude Aloud (%i)
+PartOf=graphical-session.target
+
+[Service]
+ExecStart="{engines}/%i/venv/bin/python" "{bin}" _serve %i
+UMask=0077
+# No internet for the voice engines, only local sockets.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+"""
+
+
+def missing_programs():
+    """What to install first, as (what it is, Arch package) pairs."""
+    out = []
+    if not any(shutil.which(p) for p in ("pw-cat", "paplay", "aplay")):
+        out.append(("a sound player", "pipewire-audio"))
+    if not shutil.which("ffmpeg"):
+        out.append(("ffmpeg, which changes the speed", "ffmpeg"))
+    try:
+        import gi
+    except ImportError:
+        out.append(("Python's desktop bindings", "python-gobject"))
+        gi = None
+    for name, version, what, package in (("Atspi", "2.0", "the screen reader interface", "at-spi2-core"),
+                                         ("Gtk", "4.0", "GTK 4, for the settings window", "gtk4"),
+                                         ("Adw", "1", "libadwaita, for the settings window", "libadwaita")):
+        try:
+            if gi:
+                gi.require_version(name, version)
+        except ValueError:
+            out.append((what, package))
+    try:
+        import ensurepip  # noqa: F401  (Debian and Ubuntu ship it separately, as python3-venv)
+        import venv  # noqa: F401
+    except ImportError:
+        out.append(("Python's venv module", "python"))
+    return out
+
+
+def install(args):
+    missing = missing_programs()
+    if missing:
+        names = " ".join(package for _, package in missing)
+        sys.exit("Something this needs is missing. Nothing was changed.\n"
+                 + "\n".join(f"  {what} ({package})" for what, package in missing)
+                 + (f"\nInstall it with this, then run the installer again:\n  sudo pacman -S --needed {names}" if shutil.which("pacman")
+                    else "\nThe names in brackets are Arch Linux packages. Other systems may use slightly different names."))
+    if not shutil.which("systemctl") or subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True).returncode:
+        sys.exit("This needs systemd running for your user, to keep the reader going in the background. Nothing was changed.")
+    print("1. Program")
+    BIN.parent.mkdir(parents=True, exist_ok=True)
+    if Path(__file__).resolve() != BIN.resolve():
+        (DATA / "packages").mkdir(parents=True, exist_ok=True)
+        for engine in ENGINES:
+            shutil.copyfile(packages(engine), DATA / "packages" / f"{engine}.txt")
+        shutil.copytree(fonts_folder(), DATA / "fonts", dirs_exist_ok=True)
+        shutil.copyfile(__file__, BIN)
+    BIN.chmod(0o755)
+    VOICE_UNIT.parent.mkdir(parents=True, exist_ok=True)
+    VOICE_UNIT.write_text(VOICE_UNIT_TEXT.format(engines=ENGINE_DIR, bin=BIN))
+    subprocess.run(["systemctl", "--user", "daemon-reload"])
+    for engine in ENGINES:
+        stop_engine(engine)         # so the next reply uses this version
+    print(f"  {BIN}")
+    if not args.no_voice:
+        voice = args.voice or (chosen_voice() if voice_installed(chosen_voice()) else next(iter(installed_voices()), "emma"))
+        print(f"2. Voice ({VOICES[voice]['name']})")
+        if not voice_installed(voice):
+            print(f"  Downloads about {still_needed(VOICES[voice]['engine'], 'download'):.1f} GB if its engine isn't here yet")
+        try:
+            install_voice(voice, lambda step, _: print(f"  {step}", flush=True))
+        except (VoiceProblem, OSError) as e:
+            sys.exit(f"Voice setup failed: {e}\nThe steps after this one were skipped. Run install again to retry.")
+        if args.voice or config()["voice"] != voice:
+            save_config(voice=voice)
+    print("3. Code tab")
+    edit_hooks(True)
+    print(f"  Hooks are in {SETTINGS}")
+    print("4. Chat tab")
+    if args.no_chat:
+        print("  Skipped")
+    else:
+        load_atspi()
+        UNIT.parent.mkdir(parents=True, exist_ok=True)
+        UNIT.write_text(UNIT_TEXT.format(python=sys.executable, bin=BIN))
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "--user", "enable", "claude-aloud"], check=True)
+        subprocess.run(["systemctl", "--user", "restart", "claude-aloud"], check=True)
+        print("  The watcher is running and starts when you log in")
+    print("5. Menu and shortcut")
+    add_menu_and_shortcut()
+    on_path = shutil.which("claude-aloud")
+    print(f"Done. Quit and reopen Claude Desktop, then try: {'claude-aloud' if on_path else BIN} test")
+    if not on_path:
+        print(f"To type just claude-aloud, add {BIN.parent} to your PATH.")
+
+
+def uninstall(_):
+    stop()
+    edit_hooks(False)
+    if UNIT.exists():
+        subprocess.run(["systemctl", "--user", "disable", "--now", "claude-aloud"])
+        UNIT.unlink()
+        subprocess.run(["systemctl", "--user", "daemon-reload"])
+    for engine in ENGINES:
+        stop_engine(engine)
+    if VOICE_UNIT.exists():
+        VOICE_UNIT.unlink()
+        subprocess.run(["systemctl", "--user", "daemon-reload"])
+    remove_menu_and_shortcut()
+    shutil.rmtree(DATA, ignore_errors=True)
+    shutil.rmtree(RUN, ignore_errors=True)
+    CONF.unlink(missing_ok=True)
+    try:
+        CONF.parent.rmdir()
+    except OSError:
+        pass
+    BIN.unlink(missing_ok=True)
+    print("Removed. The copies of your Claude Code settings are still beside settings.json")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="claude-aloud", description="Speak Claude's replies with a local voice.")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="command")
+    p = sub.add_parser("install", help="set up the voice, the Code tab and the Chat tab")
+    p.add_argument("--voice", choices=list(VOICES), help="the voice to install and use")
+    p.add_argument("--no-voice", action="store_true", help="skip the voice download")
+    p.add_argument("--no-chat", action="store_true", help="set up the Code tab only")
+    for name, text in (("settings", "open the settings window"), ("uninstall", "remove everything"), ("test", "say a sentence"),
+                       ("stop", "stop speaking now"), ("read-from-here", "read from the highlighted words to the end of that message"), ("on", "speak replies"), ("off", "stay silent"),
+                       ("speak", "speak text from standard input"), ("watch", "run the Chat tab watcher"),
+                       ("probe", "show what the Chat watcher can see, without message text")):
+        sub.add_parser(name, help=text)
+    p = sub.add_parser("speed", help="set the speed, such as 1.3")
+    p.add_argument("value", type=float)
+    sub.add_parser("hook")
+    sub.add_parser("_speak")
+    sub.add_parser("_free_key")
+    sub.add_parser("_serve").add_argument("engine", choices=list(ENGINES))
+    sub.add_parser("_install").add_argument("voice", choices=list(VOICES))
+    args = ap.parse_args()
+    c = args.cmd
+    if c == "install":
+        install(args)
+    elif c == "uninstall":
+        uninstall(args)
+    elif c == "settings":
+        sys.exit(settings_window())
+    elif c == "hook":
+        hook()
+    elif c == "_free_key":
+        if not speaking():
+            claim_key(False)
+    elif c == "_speak":
+        sys.exit(0 if speaker() else 1)
+    elif c == "test":
+        ok, detail = speak_now("Claude read-aloud is working.", config())
+        print(detail)
+        sys.exit(0 if ok else 1)
+    elif c == "_serve":
+        serve(args.engine)
+    elif c == "_install":
+        sys.exit(install_for_window(args.voice))
+    elif c == "speak":
+        say(sys.stdin.read(), "command", force=True)
+    elif c == "stop":
+        stop()
+    elif c == "read-from-here":
+        read_from_here()
+    elif c in ("on", "off"):
+        save_config(enabled=c == "on")
+        if c == "off":
+            stop()
+    elif c == "speed":
+        if not SLOWEST <= args.value <= FASTEST:
+            ap.error(f"speed must be between {SLOWEST} and {FASTEST:g}")
+        save_config(speed=args.value)
+    elif c == "watch":
+        watch()
+    elif c == "probe":
+        probe()
+
+
+if __name__ == "__main__":
+    main()

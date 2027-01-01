@@ -1,0 +1,37 @@
+# Maintainer: kodywegner
+pkgname=claude-aloud-git
+pkgver=r1
+pkgrel=1
+pkgdesc="Reads Claude Desktop's replies aloud with a local voice (unofficial)"
+arch=('x86_64')
+url="https://github.com/kodywegner/claude-aloud"
+license=('GPL-3.0-or-later' 'MIT' 'Bitstream-Vera' 'OFL-1.1')
+depends=('python' 'python-gobject' 'at-spi2-core' 'gtk4' 'libadwaita' 'ffmpeg' 'pipewire-audio')
+makedepends=('git')
+optdepends=('nvidia-utils: the Aiden, Rupert and Savannah voices, which need an NVIDIA card')
+provides=('claude-aloud')
+conflicts=('claude-aloud')
+install=claude-aloud.install
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "$pkgname"
+    echo "r$(git rev-list --count HEAD).$(git rev-parse --short HEAD)"
+}
+
+check() {
+    cd "$pkgname"
+    python -m unittest discover tests
+}
+
+package() {
+    cd "$pkgname"
+    install -Dm755 claude-aloud "$pkgdir/usr/lib/claude-aloud/claude-aloud"
+    install -Dm644 -t "$pkgdir/usr/lib/claude-aloud/engines" engines/*.txt engines/LICENCES.md
+    install -Dm644 -t "$pkgdir/usr/lib/claude-aloud/fonts" fonts/*
+    install -d "$pkgdir/usr/bin"
+    ln -s /usr/lib/claude-aloud/claude-aloud "$pkgdir/usr/bin/claude-aloud"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/claude-aloud/README.md"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
